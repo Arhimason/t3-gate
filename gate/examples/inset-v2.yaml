@@ -1,0 +1,29 @@
+# Isolated configuration example for "gate.mjs check". Paths are relative to
+# this file. The test suite creates its own files in a temporary directory.
+listen:
+  host: 127.0.0.1
+  port: 0
+  tls:
+    certFile: test-server.crt
+    keyFile: test-server.key
+    clientCaFile: test-client-ca.crt
+database: test-state/gate.sqlite
+adminSocket: test-state/gate-admin.sock
+t3:
+  origin: http://127.0.0.1:0
+  tokenFile: test-token
+profiles:
+  inset-v2:
+    mode: session
+    projectId: isolated-inset
+    runtimeMode: approval-required
+    prompt: "Сопровождай тестовую установку. Дожидайся событий клиента."
+    session:
+      maxDurationSeconds: 7200
+      notify: true
+      mcp:
+        server: inset
+        contract: 2
+        clientContext: true
+        instructions: "Для диалога и завершения используй инструменты установки INSET."
+grants: {}

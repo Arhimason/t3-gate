@@ -1,0 +1,33 @@
+{
+  "botTokenFile": "bot.key",
+  "routes": [
+    {
+      "chat": 123456789,
+      "users": [
+        123456789
+      ]
+    }
+  ],
+  "transcription": {
+    "enabled": false,
+    "scope": "private",
+    "profileFile": "/absolute/path/to/home-stt.json",
+    "timeoutSeconds": 90
+  },
+  "messages": {
+    "rich": true,
+    "longText": {
+      "strategy": "auto",
+      "chunkSize": 4000,
+      "maxChunks": 2,
+      "overflowFormat": "md",
+      "previewLength": 700
+    }
+  },
+  "gate": {
+    "origin": "http://127.0.0.1:9343",
+    "adminSocket": "../gate/state/gate-admin.sock",
+    "grantFile": "grant.key",
+    "profile": "telegram"
+  }
+}

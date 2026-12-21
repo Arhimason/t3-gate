@@ -1,0 +1,30 @@
+listen:
+  host: 127.0.0.1
+  port: 9343
+  # Для прямого доступа из приватной сети укажите её адрес и включите TLS.
+  # tls: {certFile: gate.pem, keyFile: gate.key}
+database: state/gate.sqlite
+t3:
+  origin: http://127.0.0.1:3773
+  tokenFile: session.key
+  # environmentId: значение из doctor
+profiles:
+  forge-repair:
+    autoSettle: true
+    workspace: /absolute/path/to/forge
+    title: "Forge repair — {{version}}"
+    promptFile: prompts/forge-repair.md
+    runtimeMode: approval-required
+    input:
+      message: disabled
+      parameters:
+        incidentId: {required: true, maxLength: 36, pattern: '[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}'}
+        version: {required: true, maxLength: 80, pattern: '[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+'}
+        upstreamSha: {required: true, maxLength: 64, pattern: '[0-9a-f]{40}([0-9a-f]{24})?'}
+    concurrency: {key: forge-repair, max: 1, onConflict: reuse}
+    startup: {timeoutSeconds: 90, retries: 3}
+grants:
+  forge:
+    profiles: [forge-repair]
+    keyFile: forge.key
+    limits: {concurrent: 1}
