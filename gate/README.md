@@ -1,6 +1,6 @@
 # T3 Gate
 
-[Сборка и запуск](../README.md#сборка) · [Архитектура](docs/architecture.md) · [Telegram](../adapters/telegram/README.md)
+[Сборка и запуск](../README.md#build) · [Архитектура](docs/architecture.md) · [Telegram](../adapters/telegram/README.md)
 
 - [Spawn API](docs/spawn-api.md) запускает отдельную задачу.
 - [Session API](docs/session-api.md) поддерживает обмен сообщениями с агентом, [вложения](docs/session-artifacts.md) и [WebSocket](docs/session-wss.md).

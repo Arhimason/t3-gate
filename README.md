@@ -1,92 +1,127 @@
 # T3 Gate
 
-Запускайте задачи в T3 Code по HTTP или общайтесь с агентом через Telegram. Можно открыть отдельный тред для личного чата или подключить существующий тред к закрытой группе. В Telegram попадают ответы и файлы, которые агент явно публикует. История треда автоматически не пересылается.
+Start a [T3 Code](https://github.com/pingdotgg/t3code) task over HTTP, chat with an agent in Telegram, or connect a private Telegram group to an existing T3 thread.
 
-- [Gate](gate/docs/architecture.md) проверяет права клиента, связывается с T3 по RPC и сохраняет состояние в SQLite.
-- [Telegram-адаптер](adapters/telegram/README.md) принимает сообщения, файлы и альбомы через long polling. Для голосовых и кружков можно включить [распознавание речи](adapters/telegram/README.md#распознавание-речи).
-- [t3-tg](adapters/telegram/sharing.md) подключает группы к тредам. Участники могут давать агенту задачи с правами выбранного треда. Приглашайте только доверенных людей.
+Gate checks client permissions, talks to T3 Server over RPC, and stores session state in SQLite. The Telegram adapter runs as a separate process and uses long polling. You can run both on one Linux machine without exposing a port to the internet.
 
-Это самостоятельный проект для T3 Code. Для работы нужен запущенный T3 Server с настроенным провайдером и зарегистрированным проектом. Пример рассчитан на Linux и один компьютер. Открывать порты в интернет не требуется.
+## Choose how to connect
 
-## Структура репозитория
+| Goal | Where to start |
+| --- | --- |
+| Start a task from a script or CI job | [Spawn API](gate/docs/spawn-api.md) |
+| Exchange messages and files across multiple turns | [Session API](gate/docs/session-api.md) and [file transfers](gate/docs/session-artifacts.md) |
+| Chat with an agent through a Telegram bot | [Telegram quickstart](#telegram-quickstart) |
+| Invite others into an existing T3 thread | [Group sharing](#share-an-existing-thread) |
 
-- [gate/](gate/) содержит сервер, SDK, документацию и тесты протокола.
-- [adapters/telegram/](adapters/telegram/) содержит бота и CLI для управления группами. Каждый адаптер устанавливается и запускается отдельно. Во время работы он обращается к Gate через API.
-- В `local/` хранятся настройки запуска, ключи и состояние. Git игнорирует этот каталог.
+The linked API and adapter guides are in Russian.
 
-## Сборка
+## Build
 
-Нужны Node.js 24.18.1+, npm, pnpm для зависимостей T3 и исходники совместимой версии [T3 Code](https://github.com/pingdotgg/t3code) с установленными зависимостями. Gate использует пакеты contracts, shared и Effect из этого дерева. Проверено с ревизией `fad28598f2ed3a3c0dad091119294a22e7928e31`. При смене версии T3 пересоберите Gate и проверьте совместимость.
+Gate and the Telegram adapter require Node.js 24.18.1 or later. To run Gate, you also need a running T3 Server with a configured provider and a registered project.
 
-Команды выполняются из корня этого репозитория. Если рядом уже есть подготовленный каталог `../t3code`, пропустите первые три команды. Для другого расположения задайте `T3_CLIENT_SOURCE` с абсолютным путём к исходникам T3.
+Gate builds against the `contracts`, `shared`, and Effect packages in a T3 Code checkout. The [tested revision](https://github.com/pingdotgg/t3code/tree/fad28598f2ed3a3c0dad091119294a22e7928e31) specifies Node.js 26.14.0 and pnpm 12.26.0 for the T3 checkout. Rebuild Gate and check compatibility whenever you switch T3 versions.
+
+Run all commands from the root of this repository. If you already have a compatible checkout with dependencies installed at `../t3code`, skip the first block. For a checkout elsewhere, set `T3_CLIENT_SOURCE` to its absolute path.
 
 ```bash
 git clone https://github.com/pingdotgg/t3code.git ../t3code
 git -C ../t3code checkout fad28598f2ed3a3c0dad091119294a22e7928e31
 (cd ../t3code && pnpm install --frozen-lockfile)
+```
 
+```bash
 npm --prefix gate ci
 npm --prefix gate run build
 ```
 
-Сборка создаёт автономный файл `gate/dist/gate.mjs`. Для запуска обоих процессов достаточно Node.js. Если нужен только HTTP API, начните с [контракта запуска](gate/docs/spawn-api.md) или [сессий](gate/docs/session-api.md).
+The build produces a standalone Node.js executable at `gate/dist/gate.mjs`. For HTTP-only deployments, continue with the [Spawn API](gate/docs/spawn-api.md) or [Session API](gate/docs/session-api.md).
 
-## Первый запуск
+## Telegram quickstart
 
-1. Создайте бота через [BotFather](https://t.me/BotFather). Используйте бота без webhook и других потребителей getUpdates. Подготовьте закрытые каталоги и ключ доступа адаптера.
+This setup creates a new T3 thread when you first message the bot. The adapter supports text, files, media albums, and optional [speech recognition](adapters/telegram/README.md#распознавание-речи) for voice and video notes.
 
-   ```bash
-   umask 077
-   mkdir -p local/gate local/telegram
-   cp adapters/telegram/gate.example.yaml local/gate/config.yaml
-   cp adapters/telegram/config.example.json local/telegram/config.json
-   node gate/dist/gate.mjs keygen local/gate/telegram-grant.key
-   cp local/gate/telegram-grant.key local/telegram/grant.key
-   ```
+### 1. Create a bot and an access key
 
-2. В `local/gate/config.yaml` задайте адрес T3 в `t3.origin` и абсолютный путь к зарегистрированному проекту в `profiles.telegram.workspace`. В `local/telegram/config.json` замените оба числа в `routes` своим Telegram ID. Сохраните токен бота в `local/telegram/bot.key` с правами 0600. Пути в конфигурациях считаются от каталога соответствующего файла.
+Create a bot with [BotFather](https://t.me/BotFather). Use a dedicated bot with no webhook and no other process calling `getUpdates`.
 
-3. В том же окружении, где работает сервер T3, выпустите сессию с правами чтения и управления. Пример использует CLI `t3`. Через 24 часа обновите файл сессии.
+```bash
+umask 077
+mkdir -p local/gate local/telegram
+cp adapters/telegram/gate.example.yaml local/gate/config.yaml
+cp adapters/telegram/config.example.json local/telegram/config.json
+node gate/dist/gate.mjs keygen local/gate/telegram-grant.key
+cp local/gate/telegram-grant.key local/telegram/grant.key
+```
 
-   ```bash
-   umask 077
-   t3 auth session issue --token-only --ttl 24h \
-     --scope orchestration:read --scope orchestration:operate > local/gate/session.key
-   ```
+### 2. Configure Gate and the adapter
 
-4. В настройках MCP в T3 добавьте stdio-сервер `gate` и оставьте его выключенным по умолчанию. Gate включает его для нужного треда. Провайдер должен передавать `T3CODE_THREAD_ID`. Заполните поля в таком порядке.
+| File | What to set |
+| --- | --- |
+| `local/gate/config.yaml` | Set `t3.origin` to your T3 Server URL and `profiles.telegram.workspace` to the absolute path of a project registered in T3. |
+| `local/telegram/config.json` | For a private chat, replace both occurrences of `123456789` in `routes` with your numeric Telegram user ID. |
+| `local/telegram/bot.key` | Create this file with permissions `0600` and paste only the bot token from BotFather. |
 
-   | Поле | Значение |
-   | --- | --- |
-   | Команда | Абсолютный путь из `command -v node` |
-   | Аргумент 1 | Абсолютный путь к `gate/dist/gate.mjs` |
-   | Аргумент 2 | `mcp` |
-   | Аргумент 3 | Абсолютный путь к `local/gate/state/gate-agent.sock` |
+Each configuration file resolves relative paths from its own directory. Git ignores `local/`, which holds credentials, configuration, and runtime state.
 
-5. Проверьте настройки и запустите Gate.
+### 3. Authorize Gate to use T3
 
-   ```bash
-   node gate/dist/gate.mjs check local/gate/config.yaml
-   node gate/dist/gate.mjs doctor local/gate/config.yaml
-   node gate/dist/gate.mjs serve local/gate/config.yaml
-   ```
+Run the T3 CLI in the same environment as T3 Server. This example grants Gate permission to read and operate threads for 24 hours. Repeat the command to renew the session before it expires.
 
-6. Во втором терминале из корня репозитория запустите адаптер и отправьте боту сообщение. В T3 появится тред. Проверить состояние можно командой `/status` в чате.
+```bash
+umask 077
+t3 auth session issue --token-only --ttl 24h \
+  --scope orchestration:read --scope orchestration:operate > local/gate/session.key
+```
 
-   ```bash
-   node adapters/telegram/main.mjs local/telegram/config.json
-   ```
+### 4. Register the Gate MCP server
 
-Для [подключения существующего треда](adapters/telegram/sharing.md) дополнительно зарегистрируйте сервер `telegram` и укажите `ownerId`. Личный аккаунт через Telethon нужен только для автоматического создания группы и проверки этого аккаунта.
+In T3's MCP settings, add a stdio server named `gate`. Leave it disabled by default. Gate enables it for the relevant thread. Your provider must pass `T3CODE_THREAD_ID` to the MCP process.
 
-## Проверки
+| Field | Value |
+| --- | --- |
+| Command | Absolute path returned by `command -v node` |
+| Argument 1 | Absolute path to `gate/dist/gate.mjs` |
+| Argument 2 | `mcp` |
+| Argument 3 | Absolute path to `local/gate/state/gate-agent.sock` |
 
-Тесты используют временные базы и обходятся без токена настоящего бота. Для Gate нужны OpenSSL и Python 3. Для проверки обработки речи установите ffmpeg и ffprobe.
+### 5. Start both processes
+
+In the first terminal, validate the configuration, check the T3 connection, and start Gate.
+
+```bash
+node gate/dist/gate.mjs check local/gate/config.yaml
+node gate/dist/gate.mjs doctor local/gate/config.yaml
+node gate/dist/gate.mjs serve local/gate/config.yaml
+```
+
+In a second terminal, start the adapter from the repository root.
+
+```bash
+node adapters/telegram/main.mjs local/telegram/config.json
+```
+
+Send the bot a message, then look for the new thread in T3. Send `/status` in Telegram to check the session.
+
+## Share an existing thread
+
+**Invite only people you trust.** Every group member can ask the agent to act with the thread's permissions, including reading project files and sharing them with the group. Gate does not automatically forward thread history or ordinary T3 replies. The agent chooses which messages and files to publish through Telegram tools.
+
+Follow the [group setup guide](adapters/telegram/sharing.md) to register the additional `telegram` MCP server, set `ownerId`, and configure the `t3-tg` CLI. Use `t3-tg share` to select an idle thread and create a private group, or `t3-tg attach` to connect an existing group. Only automatic group creation and the account check require a personal Telegram account through Telethon.
+
+## Repository layout
+
+- [gate/](gate/) contains the server, SDK, [architecture notes](gate/docs/architecture.md), and protocol tests.
+- [adapters/telegram/](adapters/telegram/) contains the [bot](adapters/telegram/README.md) and group management CLI. The adapter communicates with Gate through its API.
+
+## Tests
+
+The tests use temporary databases and a simulated Telegram bot. Gate tests require OpenSSL and Python 3. Install `ffmpeg` and `ffprobe` to test speech processing.
 
 ```bash
 npm --prefix gate test
 TEST_GATE=1 npm --prefix adapters/telegram test
+npm --prefix gate run test:standalone
 npm --prefix gate run test:integration
 ```
 
-Последняя команда поднимает изолированный T3 Server с Replay. Исходники для этого сервера можно указать через `T3_SOURCE`.
+The integration test starts an isolated T3 Server with the Replay provider. Set `T3_SOURCE` to use a different checkout for that server.
