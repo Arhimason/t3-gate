@@ -21,6 +21,7 @@ function fixture(t) {
   const api = {
     owner: 42, list: [{...group}], info: chat,
     groups: async () => structuredClone(api.list),
+    setMode(route, mode) { api.list[0].mode = mode; },
     async telegram(method, params) {
       if (method === "getMe") return {...bot,can_join_groups:true};
       if (method === "getWebhookInfo") return {};
@@ -34,7 +35,6 @@ function fixture(t) {
     },
     async session(s,path,key,data) {
       requests.push({id:s.id,path,key,data});
-      if (path === "/telegram-mode") api.list[0].mode = data.mode;
       if (path === "/cancel") api.list = [];
       return { state:"open", agentState:"idle" };
     },
@@ -64,7 +64,7 @@ test("group members, owner commands, mention/reply and restart never spawn or fi
   await send(9,"/new");
   assert.equal(requests.length,0);
   await send(10,"Hello");
-  assert.deepEqual(requests[0].data.data.author,{id:55,name:"A B",role:"member"});
+  assert.deepEqual(requests[0].data.data.data.author,{id:55,name:"A B"});
   await send(11,"/mode mention",42);
   const fresh = await next();
   assert.equal(sent.filter(m => m.method === "pinChatMessage").length,1);
@@ -74,9 +74,11 @@ test("group members, owner commands, mention/reply and restart never spawn or fi
   await send(14,"@OUR_BOT, hello");
   await send(15,"/ask@our_bot test",42);
   await send(16,"reply",55,{reply_to_message:{chat,from:bot,message_id:14,text:"bot"}});
-  const messages = requests.filter(r => r.path === "/messages").map(r => r.data.data);
+  const messages = requests.filter(r => r.path === "/adapter-messages").map(r => r.data.data.data);
   assert.deepEqual(messages.map(r => r.text),["Hello","@OUR_BOT, hello","test","reply"]);
-  assert.equal(messages[2].author.role,"owner");
+  assert.deepEqual(messages[2].author, {id:42,name:"A B"});
+  assert.deepEqual(requests.filter(r => r.path === "/adapter-messages").map(r => r.data.metadata.sender.role),
+    ["member","member","owner","member"]);
   await send(17,"/disconnect",42);
   await send(18,"nothing");
   assert.deepEqual(api.list,[]);
@@ -93,7 +95,7 @@ test("group albums survive restart and stale readers cannot publish to a new bin
   });
   const fresh = await next();
   await fresh.flushAlbums(undefined,Date.now()+2000);
-  assert.equal(requests.at(-1).data.data.attachments.length,2);
+  assert.equal(requests.at(-1).data.data.data.attachments.length,2);
   api.list = [{...group,id:"new"}];
   await fresh.syncGroups();
   assert.equal(fresh.active()[0].id,"new");
@@ -149,12 +151,12 @@ test("local CLI reports busy before getMe, and accepts a negative chat argument"
   const socket = join(dir, "admin.sock");
   const actions = [];
   const app = createServer(async (req,res) => {
-    assert.equal(req.url, "/admin/v1/telegram");
+    assert.equal(req.url, "/admin/v1/bindings");
     let body = "";
     for await (const chunk of req) body += chunk;
-    const {action, owner, bot, threadId} = JSON.parse(body);
-    assert.equal(owner,42);
-    assert.equal(bot,11);
+    const {action, account, server, threadId} = JSON.parse(body);
+    assert.match(account,/^[a-f0-9]{64}$/);
+    assert.equal(server,"telegram");
     actions.push(action);
     if (action === "list") return res.end("[]");
     assert.equal(threadId,"abc");
@@ -187,12 +189,12 @@ test("group speech runs only after membership and mention checks", async t => {
   await send(2,undefined,77,{...voice,...reply});
   await send(3,undefined,55,{...voice,...reply});
   assert.equal(calls,1);
-  assert.equal(requests[0].data.data.text,"речь 1");
-  assert.equal(requests[0].data.data.replyTo.messageId,12);
+  assert.equal(requests[0].data.data.data.text,"речь 1");
+  assert.equal(requests[0].data.data.data.replyTo.messageId,12);
   await send(4,"/mode all",42);
   await send(5,undefined,55,{video_note:{file_id:"n",duration:10}});
   assert.equal(calls,2);
-  assert.equal(requests.at(-1).data.data.attachments[0].kind,"video_note");
+  assert.equal(requests.at(-1).data.data.data.attachments[0].kind,"video_note");
 });
 
 test("a paused group resumes the unsent suffix of a multipart reply after restart", async t => {
@@ -215,4 +217,21 @@ test("a paused group resumes the unsent suffix of a multipart reply after restar
   assert.equal(await fresh.page(fresh.active()[0]), true);
   assert.equal(fresh.active()[0].seq, 1);
   assert.deepEqual(sent.map(m => m.text), ["a".repeat(4000), "b"]);
+});
+
+test("shared thread activity needs no incoming message and stops when the binding changes", async t => {
+  const { api, b, sent } = fixture(t);
+  await b.syncGroups();
+  sent.length = 0;
+  const reader = b.active()[0];
+  api.session = async (s, path) => path ? { events: [{ seq: 1, type: "agent.started" }] }
+    : { state: "open", agentState: "idle", lastSeq: 0 };
+  await b.page(reader);
+  assert.deepEqual(sent, [{ method: "sendChatAction", chat_id: chat.id, action: "typing" }]);
+  api.session = async () => {
+    b.forget(reader.id);
+    return { events: [{ seq: 2, type: "agent.started" }] };
+  };
+  assert.equal(await b.page(reader), false);
+  assert.equal(sent.length, 1);
 });

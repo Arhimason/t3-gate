@@ -11,7 +11,6 @@ import { T3 } from "./t3.ts";
 process.umask(0o077);
 async function main() {
   const [, , cmd = "serve", file = "config.yaml"] = process.argv;
-  if (cmd === "telegram-mcp" && process.argv[3]) return serveMcp(file, true);
   if (cmd === "mcp" && process.argv[3]) return serveMcp(file);
   if (cmd === "--socket") return cli(file, process.argv.slice(4));
   if (cmd === "keygen" && process.argv[3]) {
@@ -89,7 +88,12 @@ async function main() {
     await gate.close();
   }
 }
-main().catch((err) => {
+// The standalone bundle also supplies the adapter MCP SDK.
+export { serveMcp };
+export { z } from "zod";
+export { createBindingTable } from "./bindings.ts";
+
+if (import.meta.main) main().catch((err) => {
   console.error(err instanceof Error ? err.message : "Gate startup failed");
   process.exitCode = 1;
 });

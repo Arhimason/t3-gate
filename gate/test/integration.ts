@@ -111,10 +111,10 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
       defaultRuntimeMode: "approval-required",
       // Disabled fixture in the test's private T3 home. Replay never spawns it.
       mcpServers: {
-        telegram: {
+        relay: {
           enabled: false,
           command: process.execPath,
-          args: [join(tmp, "gate.mjs"), "telegram-mcp", join(tmp, "state/gate-agent.sock")],
+          args: [join(tmp, "gate.mjs"), "mcp", join(tmp, "state/gate-agent.sock")],
         },
         gate: {
           enabled: false,
@@ -409,9 +409,9 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   await eventually("spawn settled", async () => (await settled(first.threadId)) || undefined, 12000);
   assert.equal((await post("simple", "one")).id, first.id);
   t.diagnostic("T3 defaults, first run, completion and idempotent replay verified");
-  const tgAdmin = (input: object) => new Promise<any>((resolve, reject) => {
+  const bindingAdmin = (input: object) => new Promise<any>((resolve, reject) => {
     const req = request({
-      socketPath: join(tmp, config.adminSocket), path: "/admin/v1/telegram",
+      socketPath: join(tmp, config.adminSocket), path: "/admin/v1/bindings",
       method: "POST", headers,
     }, res => {
       let data = "";
@@ -419,51 +419,62 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
       res.on("end", () => res.statusCode === 200 ? resolve(JSON.parse(data)) : reject(Error(data)));
     });
     req.on("error", reject);
-    req.end(JSON.stringify({ bot: 12, owner: 34, profile: "bridge", ...input }));
+    req.end(JSON.stringify({ server: "relay", account: "demo", profile: "bridge", ...input }));
   });
-  const target = { threadId: first.threadId, chat: -100123, title: "Group", action: "attach" };
-  const threads = await tgAdmin({action:"threads"});
+  const target = { threadId: first.threadId, destination: "channel", route: randomUUID(), action: "attach" };
+  const threads = await bindingAdmin({action:"threads"});
   assert(threads.some((t: any) => t.threadId === first.threadId));
-  const group = await tgAdmin(target);
-  assert.equal((await tgAdmin(target)).id, group.id);
-  await assert.rejects(tgAdmin({...target,chat:-100111}), /thread_busy/);
-  await eventually("T3 Telegram tools", async () => (await tgAdmin({action:"list"}))[0].ready || undefined, 12000);
-  const groups = async (bot = 12) => (await fetch(origin + "/v1/sessions/telegram?profile=bridge&bot="+bot+"&owner=34",{headers})).json();
-  assert.deepEqual(await groups(99), []);
+  const group = await bindingAdmin(target);
+  assert.equal((await bindingAdmin(target)).id, group.id);
+  await assert.rejects(bindingAdmin({...target,destination:"other"}), /thread_busy/);
+  await eventually("T3 adapter tools", async () => (await bindingAdmin({action:"list"}))[0].ready || undefined, 12000);
+  const groups = async (account = "demo") => (await fetch(origin + "/v1/sessions/bindings?profile=bridge&server=relay&account="+account,{headers})).json();
+  assert.deepEqual(await groups("another"), []);
   const [channel] = await groups();
   const groupUrl = origin + "/v1/sessions/" + group.id;
-  const groupHeaders = { ...headers, Authorization: "Bearer " + channel.token, "Idempotency-Key": "telegram" };
-  const tgMcp = () => {
+  const groupHeaders = { ...headers, Authorization: "Bearer " + channel.token, "Idempotency-Key": "relay" };
+  const relayMcp = () => {
     const input = [
       {id:1,method:"initialize"},{id:2,method:"tools/list"},
       {id:3,method:"tools/call",params:{name:"send_message",arguments:{text:"group response",replyTo:15}}},
     ].map(frame => JSON.stringify({jsonrpc:"2.0", ...frame})).join("\n")+"\n";
-    return execFileSync(process.execPath,["gate.mjs","telegram-mcp",join(tmp,"state/gate-agent.sock")],
+    return execFileSync(process.execPath,["--input-type=module","-e",`
+      import {serveMcp,z} from "./gate.mjs";
+      await serveMcp(process.argv[1],{ name:"relay", instructions:"Example",
+        tools:{send_message:{description:"Reply", input:z.object({text:z.string(),replyTo:z.number()}),
+          invoke:(data,call)=>call({action:"message",data})}}});
+    `,join(tmp,"state/gate-agent.sock")],
       { cwd:tmp, env:{...env,T3CODE_THREAD_ID:first.threadId}, encoding:"utf8", timeout:15000, input })
       .trim().split("\n").map(line => JSON.parse(line).result);
   };
   await stop(gate, true);
   await startGate();
   assert.equal((await groups())[0].id, group.id);
-  const intro = tgMcp();
-  assert.equal(intro[0].serverInfo.name, "telegram");
-  assert.deepEqual(intro[1].tools.map((t:any) => t.name), ["get_chat_info","send_message"]);
+  const intro = relayMcp();
+  assert.equal(intro[0].serverInfo.name, "relay");
+  assert.deepEqual(intro[1].tools.map((t:any) => t.name), ["send_message"]);
   assert.equal(intro[2].isError, undefined);
   const groupEvents = async () => (await (await fetch(groupUrl+"/events",{headers:groupHeaders})).json()).events;
   assert.deepEqual((await groupEvents()).filter((e:any) => e.type === "message").map((e:any) => e.data),
     [{text:"group response",replyTo:15}]);
-  const posted = await fetch(groupUrl+"/messages",{method:"POST",headers:groupHeaders,body:JSON.stringify({text:"hello"})});
-  assert.equal(posted.status,202);
-  await eventually("Telegram message to existing T3 thread",async () =>
+  const adapterPayload = JSON.stringify({ metadata:{sender:{id:"34",role:"owner"}}, data:{text:"hello"} });
+  const deliver = (auth: string, path = "/adapter-messages") => fetch(groupUrl + path, {
+    method: "POST", headers: { ...groupHeaders, Authorization: auth }, body: adapterPayload,
+  });
+  assert.equal((await deliver(groupHeaders.Authorization)).status, 401);
+  assert.equal((await deliver(headers.Authorization)).status, 202);
+  assert.equal((await deliver(headers.Authorization)).status, 200);
+  assert.equal((await deliver(groupHeaders.Authorization, "/messages")).status, 409);
+  await eventually("adapter message to existing T3 thread",async () =>
     (await groupEvents()).find((e:any)=>e.type==="message.dispatched"),12000);
-  await tgAdmin({action:"disconnect",id:group.id});
+  await bindingAdmin({action:"disconnect",id:group.id});
   assert.deepEqual(await groups(),[]);
-  assert.equal(tgMcp()[2].isError,true);
-  await eventually("Telegram MCP removed when idle", async () => {
-    try { return await tgAdmin({action:"check",threadId:first.threadId}); }
-    catch (err) { if (!String(err).includes("telegram_detaching")) throw err; }
+  assert.equal(relayMcp()[2].isError,true);
+  await eventually("adapter MCP removed when idle", async () => {
+    try { return await bindingAdmin({action:"check",threadId:first.threadId}); }
+    catch (err) { if (!String(err).includes("binding_detaching")) throw err; }
   }, 25000);
-  t.diagnostic("Existing T3 thread, Telegram MCP, recovery, delivery and disconnect verified");
+  t.diagnostic("Existing T3 thread, adapter MCP, recovery, delivery and disconnect verified");
   const sessionResponse = await fetch(origin + "/v1/sessions", {
     method: "POST",
     headers: { ...headers, "Idempotency-Key": "session-test" },
@@ -607,8 +618,8 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   t.diagnostic("Invitation and original session credentials survived Gate restart");
   const approval = await post("approve", "two");
   await status(approval.id, "waiting");
-  await assert.rejects(transport.telegramTarget(approval.threadId, undefined, AbortSignal.timeout(15000)), /thread_busy/);
-  await assert.rejects(tgAdmin({action:"check",threadId:approval.threadId}), /thread_busy/);
+  await assert.rejects(transport.bindingTarget(approval.threadId, "relay", undefined, AbortSignal.timeout(15000)), /thread_busy/);
+  await assert.rejects(bindingAdmin({action:"check",threadId:approval.threadId}), /thread_busy/);
   assert.deepEqual(await groups(), []);
   assert.equal(await settled(approval.threadId), false);
   assert.equal((await post("approve", "alias")).id, approval.id);

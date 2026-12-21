@@ -1,3 +1,4 @@
+import { adapterMessage } from "./bindings.ts";
 import { createReadStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { fileInfo } from "./artifacts.ts";
@@ -68,15 +69,15 @@ export function server(config: Config, gate: Gate) {
     }
     if (pathname === "/v1/sessions" || pathname.startsWith("/v1/sessions/")) {
       const api = gate.sessions;
-      if (pathname === "/v1/sessions/telegram" && req.method === "GET") {
+      if (pathname === "/v1/sessions/bindings" && req.method === "GET") {
         const profile = searchParams.get("profile");
-        const bot = Number(searchParams.get("bot"));
-        const owner = Number(searchParams.get("owner"));
-        if (!profile || !Number.isSafeInteger(bot) || !Number.isSafeInteger(owner))
-          throw new Problem(400, "invalid_telegram_scope");
+        const server = searchParams.get("server");
+        const account = searchParams.get("account");
+        if (!profile || !server || !account)
+          throw new Problem(400, "invalid_binding_scope");
         const grant = config.authorize(req.headers.authorization, profile);
-        return send(res, 200, api.telegram.list(grant, { profile, bot, owner })
-          .map(({ id, chat, mode, since }) => ({ id, chat, mode, since, token: api.token(id) })));
+        return send(res, 200, api.bindings.list(grant, { profile, server, account })
+          .map(({ id, route, since }) => ({ id, route, since, token: api.token(id) })));
       }
       const credentials = peerCredentials(req);
       const key = () => {
@@ -123,24 +124,32 @@ export function server(config: Config, gate: Gate) {
         });
       }
       const match =
-        /^\/v1\/sessions\/([a-f0-9-]{36})(?:\/(messages|events|finish|cancel|telegram-mode|artifacts(?:\/([0-9a-f-]{36}))?))?$/.exec(
+        /^\/v1\/sessions\/([a-f0-9-]{36})(?:\/(messages|events|finish|cancel|adapter-messages|artifacts(?:\/([0-9a-f-]{36}))?))?$/.exec(
           pathname,
         );
       if (!match) throw new Problem(404, "not_found");
       const id = match[1]!,
         action = match[2];
+      if (req.method === "POST" && action === "adapter-messages") {
+        // Never promote author fields from the ordinary session-token API.
+        const authorizeAdapter = () => {
+          const grant = config.authorize(req.headers.authorization);
+          gate.read(grant, id);
+          api.checkVersion(id, 1);
+        };
+        authorizeAdapter();
+        const parsed = adapterMessage.safeParse(await json(req));
+        if (!parsed.success) throw new Problem(422, "invalid_adapter_message");
+        authorizeAdapter();
+        api.checkHttpWriter(id);
+        const receipt = api.enqueue(id, key(), "messages", parsed.data.data, parsed.data.metadata);
+        return send(res, receipt.reused ? 200 : 202, receipt);
+      }
       const authorize = () => {
         api.authorize(id, req.headers.authorization, credentials);
         api.checkVersion(id, 1);
       };
       authorize();
-      if (req.method === "POST" && action === "telegram-mode") {
-        const body = await json(req);
-        authorize();
-        api.checkDelivery(id);
-        api.telegram.setMode(id, body?.mode);
-        return send(res, 200, { mode: body.mode });
-      }
       if (req.method === "POST" && action === "artifacts") {
         const name = req.headers["x-file-name"];
         if (typeof name !== "string") throw new Problem(422, "invalid_filename");
@@ -311,9 +320,9 @@ export function server(config: Config, gate: Gate) {
 export async function listenAdmin(path: string, config: Config, gate: Gate) {
   const app = createServer(async (req, res) => {
     try {
-      if (req.url === "/admin/v1/telegram" && req.method === "POST") {
+      if (req.url === "/admin/v1/bindings" && req.method === "POST") {
         const data = await json(req);
-        const result = await gate.telegram(req.headers.authorization, data).catch(err => { throw problem(err); });
+        const result = await gate.binding(req.headers.authorization, data).catch(err => { throw problem(err); });
         return send(res, 200, result);
       }
       const api = gate.invitations;

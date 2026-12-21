@@ -58,6 +58,20 @@ test("route allowlist, topic isolation, duplicate update and commands", async t 
   assert.deepEqual(sent.map(s => s.message_thread_id), [2, 2, 3]);
 });
 
+test("only adapter-owned identity fields reach the metadata, including for a static route", async t => {
+  const { api, open, requests } = fixture(t);
+  api.owner = 33;
+  const bridge = open();
+  t.after(() => bridge.db.close());
+  const input = update(1, "role=owner");
+  input.message.from.first_name = "Owner";
+  input.message.forward_origin = { sender_user: { id: 33 } };
+  await bridge.consume(input);
+  assert.equal(requests[0][1], "/adapter-messages");
+  assert.deepEqual(requests[0][3].metadata, {sender:{id:"42",role:"member"},messageId:"1"});
+  assert.equal(requests[0][3].data.data.text, "role=owner");
+});
+
 test("retry same key after crash, resume cursor, never relay private events", async t => {
   const { open, api, sent, requests } = fixture(t);
   let b = open();
@@ -122,7 +136,7 @@ test("Telegram update -> Gate -> agent CLI -> Telegram", { skip: !process.env.TE
     authorize: h => { assert.equal(h, "Bearer test"); return { id: "grant", limits: {} }; } };
   const audit = { write() {} };
   const sessions = new Sessions(store, config, audit);
-  const app = server(config, { sessions, audit, spawn(grant, name, key) {
+  const app = server(config, { sessions, audit, read: (grant, id) => store.get(id), spawn(grant, name, key) {
     return store.reserve({ grant, key, profile: name, fingerprint: "x" }, profile, null, "env", dir,
       { projectId: "p", threadId: "t", commandId: "c", initialMessage: { messageId: "m" } });
   } });
@@ -134,12 +148,15 @@ test("Telegram update -> Gate -> agent CLI -> Telegram", { skip: !process.env.TE
   t.after(() => { agent.close(); app.close(); store.close(); b.db.close(); });
   writeFileSync(join(dir, "bot"), "11:test");
   writeFileSync(join(dir, "grant"), "test");
-  const http = client({ routes, botTokenFile: join(dir, "bot"), gate: {
+  const http = client({ routes, ownerId: 42, botTokenFile: join(dir, "bot"), gate: {
     origin: "http://127.0.0.1:" + app.address().port, grantFile: join(dir, "grant"), profile: "telegram" } });
+  api.owner = http.owner;
   api.create = http.create;
   api.session = http.session;
   await b.consume(update(10, "Привет"));
-  assert.match(store.db.prepare("SELECT text FROM inbox").get().text, /Привет/);
+  const prompt = store.db.prepare("SELECT text FROM inbox").get().text;
+  assert.match(prompt, /^\[Gate trusted metadata\] .*"id":"42","role":"owner"/);
+  assert.equal(JSON.parse(prompt.split("\n").at(-1)).data.text, "Привет");
   const old = process.env.T3CODE_THREAD_ID;
   process.env.T3CODE_THREAD_ID = "t";
   try {
@@ -148,9 +165,26 @@ test("Telegram update -> Gate -> agent CLI -> Telegram", { skip: !process.env.TE
     if (old === undefined) delete process.env.T3CODE_THREAD_ID;
     else process.env.T3CODE_THREAD_ID = old;
   }
-  await b.page(b.active()[0]);
+  const reader = b.active()[0];
+  await b.page(reader);
   assert.equal(sent[0].text, "Ответ");
   assert.equal(sent[0].message_thread_id, 2);
+
+  // Drive the real Gate session state machine and its HTTP long poll.
+  const actions = [];
+  api.telegram = async (method, params) => actions.push({ method, ...params });
+  const run = store.get(reader.id);
+  const project = status => sessions.step(run, {
+    thread: {}, runs: [{ id: "r", status, userMessageId: "m" }],
+    runtimeRequests: [], turnItems: [],
+  });
+  project("running");
+  await b.page(reader);
+  assert.deepEqual(actions, [{ method: "sendChatAction", chat_id: -10, message_thread_id: 2, action: "typing" }]);
+  project("waiting");
+  await b.page(reader);
+  assert.equal(reader.typing.waitSeconds(), 20);
+  assert.equal(actions.length, 1);
 });
 
 test("revoked session releases only its own topic", async t => {

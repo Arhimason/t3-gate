@@ -1,4 +1,4 @@
-import { telegramAdmin } from "./telegram.ts";
+import { bindingAdmin } from "./bindings.ts";
 import type { Access } from "./invitations.ts";
 import { Settlements } from "./settlements.ts";
 import { Sessions } from "./sessions.ts";
@@ -43,7 +43,7 @@ export class Gate {
   private readonly settlements: Settlements;
   readonly audit: Audit;
   private readonly t3: Pick<T3, "prepare" | "health" | "follow"> &
-    Partial<Pick<T3, "interact" | "telegramTarget" | "telegramThreads" | "restoreTelegram">>;
+    Partial<Pick<T3, "interact" | "bindingTarget" | "bindingThreads" | "restoreBinding">>;
   private readonly stop = new AbortController();
   private readonly workers = new Set<Promise<void>>();
   private readonly updates = new EventEmitter().setMaxListeners(0);
@@ -68,7 +68,7 @@ export class Gate {
     if (this.resumed) return;
     this.resumed = true;
     for (const id of this.settlements.ready()) this.settle(id);
-    for (const group of this.sessions.telegram.pendingRestore()) this.restoreTelegram(group);
+    for (const binding of this.sessions.bindings.pendingRestore()) this.restoreBinding(binding);
     for (const id of this.sessions.active()) this.watchSession(id);
     for (const run of this.store.active()) {
       this.audit.run("recovery.started", run);
@@ -81,12 +81,12 @@ export class Gate {
     await Promise.allSettled([...this.workers]);
     this.store.close();
   }
-  async telegram(header: string | undefined, data: unknown) {
-    const parsed = telegramAdmin.safeParse(data);
-    if (!parsed.success) throw new Problem(422, "invalid_telegram_request");
+  async binding(header: string | undefined, data: unknown) {
+    const parsed = bindingAdmin.safeParse(data);
+    if (!parsed.success) throw new Problem(422, "invalid_binding_request");
     const req = parsed.data;
     const grant = this.config.authorize(header, req.profile);
-    const bindings = this.sessions.telegram;
+    const bindings = this.sessions.bindings;
     const list = bindings.list(grant, req);
     if (req.action === "list") return list;
     if (req.action === "disconnect") {
@@ -96,23 +96,23 @@ export class Gate {
     }
     const profile = this.config.profiles[req.profile]!;
     if (profile.mode !== "session" || !profile.session?.notify || profile.concurrency)
-      throw new Problem(409, "incompatible_telegram_profile");
+      throw new Problem(409, "incompatible_binding_profile");
     this.sessions.checkProfile(req.profile, 1, false);
     const env = this.store.environment();
     const signal = this.stop.signal;
-    if (!this.t3.telegramThreads || !this.t3.telegramTarget)
-      throw new Problem(503, "telegram_unavailable");
-    if (req.action === "threads") return this.t3.telegramThreads(env, signal);
+    if (!this.t3.bindingThreads || !this.t3.bindingTarget)
+      throw new Problem(503, "binding_unavailable");
+    if (req.action === "threads") return this.t3.bindingThreads(env, signal);
     const prior = list.find(b => b.threadId === req.threadId);
-    if (prior && req.action === "attach" && prior.chat === req.chat) return prior;
-    bindings.check(grant, req.threadId, req.action === "attach" ? req.chat : undefined);
-    const dest = await this.t3.telegramTarget(req.threadId, env, signal);
+    if (prior && req.action === "attach" && prior.destination === req.destination) return prior;
+    bindings.check(grant, req.threadId, req.action === "attach" ? req : undefined);
+    const dest = await this.t3.bindingTarget(req.threadId, req.server, env, signal);
     if (req.action === "check") {
       const { title, project, runtimeMode } = dest;
       return { title, project, runtimeMode };
     }
     const binding = bindings.create(grant, profile, req, dest);
-    this.audit.write("telegram.attached", { id: binding.id });
+    this.audit.write("binding.attached", { id: binding.id });
     this.watchSession(binding.id);
     return binding;
   }
@@ -285,37 +285,37 @@ export class Gate {
     this.workers.add(worker);
   }
 
-  private restoreTelegram(group: { id: string; threadId: string; previous: number | null }) {
+  private restoreBinding(binding: { id: string; threadId: string; server: string; previous: number | null }) {
     const signal = this.stop.signal;
     const restore = async () => {
-      if (!this.t3.restoreTelegram) return;
-      const row = this.store.get(group.id);
+      if (!this.t3.restoreBinding) return;
+      const row = this.store.get(binding.id);
       let retry = 1500;
       while (!signal.aborted) {
         try {
-          if (await this.t3.restoreTelegram(row, group.threadId, group.previous, signal)) {
-            this.sessions.telegram.restored(group.id);
+          if (await this.t3.restoreBinding(row, binding.threadId, binding.server, binding.previous, signal)) {
+            this.sessions.bindings.restored(binding.id);
             return;
           }
         } catch {
-          if (retry === 1500) this.audit.write("telegram.restore_pending", { id: group.id });
+          if (retry === 1500) this.audit.write("binding.restore_pending", { id: binding.id });
         }
         await delay(retry, undefined, { signal });
         retry = Math.min(60000, retry * 2);
       }
     };
     const worker = restore().catch(() => {
-      if (!signal.aborted) this.audit.write("telegram.restore_failed", { id: group.id });
+      if (!signal.aborted) this.audit.write("binding.restore_failed", { id: binding.id });
     }).finally(() => this.workers.delete(worker));
     this.workers.add(worker);
   }
   private watchSession(id: string) {
-    const group = this.sessions.telegram.get(id);
+    const binding = this.sessions.bindings.get(id);
     const worker = this.sessions
       .supervise(id, this.t3, this.stop.signal)
       .then(() => {
-        if (!group) this.settle(id);
-        else if (!this.stop.signal.aborted && group.previous !== 1) this.restoreTelegram(group);
+        if (!binding) this.settle(id);
+        else if (!this.stop.signal.aborted && binding.previous !== 1) this.restoreBinding(binding);
       })
       .catch((err) => {
         if (!this.stop.signal.aborted)

@@ -1,4 +1,4 @@
-import { TelegramBindings } from "./telegram.ts";
+import { ThreadBindings, eventText, type Metadata } from "./bindings.ts";
 import { basename } from "node:path";
 import { Artifacts, fileInfo, getFile, sendAlbum, sendFile, workspaceFile } from "./artifacts.ts";
 import { linkedRuns } from "./session-runs.ts";
@@ -42,7 +42,7 @@ const live = (s: Row) => ["open", "closing", "cancelling"].includes(s.state);
 const finishPrompt =
   "The client has finished sending events. Complete final checks and use the session finish tool or CLI, or end your final answer with __SESSION__FINISHED__ on its own line.";
 export class Sessions {
-  readonly telegram: TelegramBindings;
+  readonly bindings: ThreadBindings;
   readonly support: Support;
   readonly artifacts: Artifacts;
   // Renewed by invitation clients on each poll. Deliberately lost on restart.
@@ -63,7 +63,7 @@ export class Sessions {
     this.config = config;
     this.audit = audit;
     this.db = store.db;
-    this.telegram = new TelegramBindings(store);
+    this.bindings = new ThreadBindings(store);
     this.artifacts = new Artifacts(this.db);
     this.support = new Support(this.db, config);
     store.invitations.onRevoke = id => this.support.revoked(id);
@@ -274,7 +274,7 @@ export class Sessions {
       .get(id) as Pending | undefined;
   }
   disconnect(id: string) {
-    if (!this.telegram.get(id)) throw new Problem(404, "binding_not_found");
+    if (!this.bindings.get(id)) throw new Problem(404, "binding_not_found");
     this.end(id, "cancelled");
   }
   enqueue(
@@ -282,14 +282,15 @@ export class Sessions {
     key: string,
     action: "messages" | "finish" | "cancel",
     body: unknown,
+    metadata?: Metadata,
   ) {
-    const attached = this.telegram.get(id);
+    const attached = this.bindings.get(id);
     if (attached && action === "finish") throw new Problem(409, "attached_thread");
     if (attached && action === "cancel") {
       this.disconnect(id);
       return { messageId: id, reused: false };
     }
-    const fingerprint = hash(JSON.stringify([action, body]));
+    const fingerprint = hash(JSON.stringify(metadata ? [action, body, metadata] : [action, body]));
     return this.change(id, (s) => {
       const prev = this.db
         .prepare("SELECT fingerprint,messageId FROM inbox WHERE id=? AND key=?")
@@ -317,9 +318,7 @@ export class Sessions {
       const messageId = randomUUID();
       const text =
         action === "messages"
-          ? (attached
-            ? "Telegram group event. Reply publicly via telegram MCP send_message or send_file. T3 answers stay private. Untrusted JSON:\n"
-            : "External session event (untrusted JSON):\n") + JSON.stringify(body)
+          ? eventText(body, attached, metadata, attached?.server ?? (metadata && this.store.get(id).grantId))
           : action === "finish"
             ? finishPrompt
             : null;
@@ -341,9 +340,9 @@ export class Sessions {
     });
   }
   private fromThread(thread: string, binding?: unknown) {
-    const attached = this.telegram.byThread(thread);
+    const attached = this.bindings.byThread(thread);
     if (binding !== undefined || attached) {
-      if (!attached || attached.id !== binding) throw new Problem(409, "group_disconnected");
+      if (!attached || attached.id !== binding) throw new Problem(409, "binding_disconnected");
       return attached.id;
     }
     if (thread.startsWith("attachment:")) throw new Problem(404, "unknown_thread");
@@ -450,21 +449,19 @@ export class Sessions {
     });
   }
   agent(thread: string, action: string, data: unknown, result?: string, bindingId?: unknown) {
-    if (action === "telegram_binding") {
-      const group = this.telegram.byThread(thread);
-      if (!group) throw new Problem(409, "group_disconnected");
-      this.checkDelivery(group.id);
-      return { id: group.id };
+    if (action === "binding") {
+      const binding = this.bindings.byThread(thread);
+      if (!binding || binding.server !== data) throw new Problem(409, "binding_disconnected");
+      this.checkDelivery(binding.id);
+      return { id: binding.id };
     }
     const id = this.fromThread(thread, bindingId);
     if (bindingId !== undefined) {
       this.checkDelivery(id);
-      if (action === "get_chat_info") {
-        const { title, mode } = this.telegram.get(id)!;
-        return { title, mode, access: "group-members", files: !!this.options(id).artifacts?.enabled };
+      if (action === "binding_info") {
+        return { route: this.bindings.get(id)!.route, files: !!this.options(id).artifacts?.enabled };
       }
-      if (action !== "send_message") throw new Problem(409, "attached_thread");
-      action = "message";
+      if (action !== "message") throw new Problem(409, "attached_thread");
     }
     if (action === "contextClosed") return this.support.acknowledge(id, data);
     if (action === "activity") return this.activity(id, data);
@@ -731,9 +728,9 @@ export class Sessions {
         this.end(id, "expired");
         return;
       }
-      const group = this.telegram.get(id);
+      const binding = this.bindings.get(id);
       const row = this.store.get(id);
-      if (group) row.threadId = group.threadId;
+      if (binding) row.threadId = binding.threadId;
       if (!row.createdAt) {
         if (row.finishedAt) {
           this.end(id, "failed");
@@ -757,7 +754,7 @@ export class Sessions {
               return null;
             }
             if (s.expires && Date.now() >= s.expires) return null;
-            if (group) {
+            if (binding) {
               const state = this.get(id);
               if (!live(state)) return null;
               return this.sharedStep(row, p, state);
@@ -765,12 +762,12 @@ export class Sessions {
             return this.step(row, p);
           },
           (c) => this.accepted(id, c),
-          group && { ...group,
+          binding && { ...binding,
             connected: () => {
               try { this.checkDelivery(id); return true; } catch { return false; }
             },
             needsHistory: () => !!this.pending(id)?.mode,
-            activate: () => this.db.prepare("UPDATE telegram_bindings SET ready=1 WHERE id=?").run(id) },
+            activate: () => this.db.prepare("UPDATE thread_bindings SET ready=1 WHERE id=?").run(id) },
         );
       } catch {
         if (signal.aborted) return;

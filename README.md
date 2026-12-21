@@ -63,6 +63,8 @@ cp local/gate/telegram-grant.key local/telegram/grant.key
 
 Each configuration file resolves relative paths from its own directory. Git ignores `local/`, which holds credentials, configuration, and runtime state.
 
+Set `ownerId` in the adapter configuration to your numeric Telegram ID to label senders in private chats. In shared groups, the adapter also checks that this ID belongs to the group creator. Gate puts the [sender header](gate/docs/adapters.md#автор-сообщения) above the message content. The label grants no extra permissions.
+
 ### 3. Authorize Gate to use T3
 
 Run the T3 CLI in the same environment as T3 Server. This example grants Gate permission to read and operate threads for 24 hours. Repeat the command to renew the session before it expires.
@@ -100,11 +102,11 @@ In a second terminal, start the adapter from the repository root.
 node adapters/telegram/main.mjs local/telegram/config.json
 ```
 
-Send the bot a message, then look for the new thread in T3. Send `/status` in Telegram to check the session.
+Send the bot a message, then look for the new thread in T3. Telegram shows a typing indicator while the agent is working. Send `/status` in Telegram to check the session.
 
 ## Share an existing thread
 
-**Invite only people you trust.** Every group member can ask the agent to act with the thread's permissions, including reading project files and sharing them with the group. Gate does not automatically forward thread history or ordinary T3 replies. The agent chooses which messages and files to publish through Telegram tools.
+**Invite only people you trust.** Every group member can ask the agent to act with the thread's permissions, including reading project files and sharing them with the group. Group members see the typing indicator even for turns started directly in T3. Gate does not automatically forward thread history or ordinary T3 replies. The agent chooses which messages and files to publish through Telegram tools.
 
 Follow the [group setup guide](adapters/telegram/sharing.md) to register the additional `telegram` MCP server, set `ownerId`, and configure the `t3-tg` CLI. Use `t3-tg share` to select an idle thread and create a private group, or `t3-tg attach` to connect an existing group. Only automatic group creation and the account check require a personal Telegram account through Telethon.
 
@@ -112,6 +114,8 @@ Follow the [group setup guide](adapters/telegram/sharing.md) to register the add
 
 - [gate/](gate/) contains the server, SDK, [architecture notes](gate/docs/architecture.md), and protocol tests.
 - [adapters/telegram/](adapters/telegram/) contains the [bot](adapters/telegram/README.md) and group management CLI. The adapter communicates with Gate through its API.
+
+To build another adapter, see the [adapter API and MCP example](gate/docs/adapters.md). For existing Telegram installations, follow the [migration guide](adapters/telegram/sharing.md#миграция-привязок) before restarting Gate.
 
 ## Tests
 

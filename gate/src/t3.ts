@@ -274,21 +274,21 @@ export class T3 {
   }
 
   // Changing the tool set detaches the provider, so retry only after work ends.
-  async restoreTelegram(row: Run, id: string, previous: number | null, signal: AbortSignal) {
+  async restoreBinding(row: Run, id: string, server: string, previous: number | null, signal: AbortSignal) {
     const session = await this.connect(row.environmentId, signal);
     const threadId = ThreadId.make(id);
     const restore = Effect.gen(function* () {
       const t3 = yield* client;
       const p = yield* t3[rpc.getThreadProjection]({ threadId, fields: ["runs","runtimeRequests"] });
       const overrides = p.thread.toolOverrides;
-      if (p.thread.projectId !== row.projectId || overrides?.mcpServers?.telegram !== true) return true;
+      if (p.thread.projectId !== row.projectId || overrides?.mcpServers?.[server] !== true) return true;
       if (busy(p)) return false;
       const mcpServers = { ...overrides.mcpServers };
-      if (previous === null) delete mcpServers.telegram;
-      else mcpServers.telegram = false;
+      if (previous === null) delete mcpServers[server];
+      else mcpServers[server] = false;
       yield* t3[rpc.dispatchCommand]({
         type: "thread.tool-overrides.set", threadId,
-        commandId: CommandId.make("telegram-detach:" + row.id),
+        commandId: CommandId.make("detach:" + row.id),
         toolOverrides: { ...overrides, mcpServers },
       });
       return true;
@@ -297,7 +297,7 @@ export class T3 {
       Effect.provide(await this.transport(session)), Effect.scoped, Effect.timeout("15 seconds")), { signal });
   }
 
-  async telegramThreads(expected: string | undefined, signal: AbortSignal) {
+  async bindingThreads(expected: string | undefined, signal: AbortSignal) {
     const session = await this.connect(expected, signal);
     const projects = new Map((await this.projects(session))
       .filter(p => !p.archivedAt && !p.deletedAt).map(p => [p.id, p.title]));
@@ -317,7 +317,7 @@ export class T3 {
       .sort((a,b) => b.updated.localeCompare(a.updated));
   }
 
-  async telegramTarget(id: string, expected: string | undefined, signal: AbortSignal) {
+  async bindingTarget(id: string, server: string, expected: string | undefined, signal: AbortSignal) {
     const session = await this.connect(expected, signal);
     const projects = await this.projects(session);
     const threadId = ThreadId.make(id);
@@ -341,10 +341,10 @@ export class T3 {
     const { project, root } = resolveProject(projects, { projectId: thread.projectId });
     const workspace = thread.worktreePath ? canonical(thread.worktreePath) : root;
     if (!workspace) throw new Problem(409, "workspace_unavailable");
-    const signature = checkProjectMcp(config.settings, project.id, project.workspaceRoot, "telegram", tools.mcpServers);
+    const signature = checkProjectMcp(config.settings, project.id, project.workspaceRoot, server, tools.mcpServers);
     return { env: session.env, projectId: project.id, root: workspace, signature,
       title: thread.title, project: project.title, runtimeMode: thread.runtimeMode,
-      previous: thread.toolOverrides?.mcpServers?.telegram ?? null };
+      previous: thread.toolOverrides?.mcpServers?.[server] ?? null };
   }
 
   async prepare(
@@ -423,13 +423,13 @@ export class T3 {
       p: OrchestrationV2ThreadProjection,
     ) => OrchestrationV2Command | number | null,
     accepted: (c: OrchestrationV2Command) => void,
-    group?: { signature: string; ready: number; connected(): boolean; activate(): void; needsHistory(): boolean },
+    binding?: { server: string; signature: string; ready: number; connected(): boolean; activate(): void; needsHistory(): boolean },
   ) {
     const session = await this.connect(row.environmentId, signal);
     const { root } = resolveProject(await this.projects(session), {
       projectId: row.projectId,
     });
-    if (!group && root !== row.root) throw new Problem(503, "workspace_changed");
+    if (!binding && root !== row.root) throw new Problem(503, "workspace_changed");
     const threadId = ThreadId.make(row.threadId);
     const loop = Effect.gen(function* () {
       const t3 = yield* client;
@@ -437,19 +437,20 @@ export class T3 {
       while (!signal.aborted) {
         const p = yield* t3[rpc.getThreadProjection]({
           threadId,
-          fields: group && !group.needsHistory() ? ["runs", "runtimeRequests"]
+          fields: binding && !binding.needsHistory() ? ["runs", "runtimeRequests"]
             : ["runs", "runtimeRequests", "turnItems"],
         }).pipe(Effect.timeout("10 seconds"));
         if (signal.aborted) return;
         if (p.thread.id !== threadId || p.thread.projectId !== row.projectId)
           throw new Problem(503, "thread_mismatch");
-        if (group) {
-          if (!group.connected()) return;
+        if (binding) {
+          const server = binding.server;
+          if (!binding.connected()) return;
           if (p.thread.archivedAt || (p.thread.worktreePath ? canonical(p.thread.worktreePath) : root) !== row.root)
             throw new Problem(409, "thread_unavailable");
           const previous = p.thread.toolOverrides;
-          if (previous?.mcpServers?.telegram !== true) {
-            if (verified || group.ready) throw new Problem(409, "telegram_disabled");
+          if (previous?.mcpServers?.[server] !== true) {
+            if (verified || binding.ready) throw new Problem(409, "binding_disabled");
             // T3 cannot replace a provider's tool set until its current work ends.
             if (busy(p)) {
               yield* Effect.sleep(1000);
@@ -457,18 +458,18 @@ export class T3 {
             }
             yield* t3[rpc.dispatchCommand]({
               type: "thread.tool-overrides.set", threadId,
-              commandId: CommandId.make("telegram:" + row.id),
-              toolOverrides: { ...previous, mcpServers: { ...previous?.mcpServers, telegram: true } },
+              commandId: CommandId.make("attach:" + row.id),
+              toolOverrides: { ...previous, mcpServers: { ...previous?.mcpServers, [server]: true } },
             }).pipe(Effect.timeout("10 seconds"));
             continue;
           }
           if (!verified) {
             const tools = yield* t3[WS_METHODS.toolsList]({ threadId }).pipe(Effect.timeout("10 seconds"));
-            if (!tools.mcpServers.some(s => s.name === "telegram" && s.enabled &&
-                !s.settingsEnabled && fingerprint(s) === group.signature))
+            if (!tools.mcpServers.some(s => s.name === server && s.enabled &&
+                !s.settingsEnabled && fingerprint(s) === binding.signature))
               throw new Problem(503, "gate_mcp_unavailable");
-            if (!group.connected()) return;
-            group.activate();
+            if (!binding.connected()) return;
+            binding.activate();
             verified = true;
           }
         }

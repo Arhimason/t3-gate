@@ -1,3 +1,4 @@
+import { accountKey, prepareLink, resolveLinks } from "./links.mjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, mkdirSync } from "node:fs";
@@ -22,19 +23,24 @@ function adminClient(config, bot) {
   const socketPath = config.gate.adminSocket;
   if (!socketPath || !config.ownerId) throw Error("Set gate.adminSocket and ownerId in config.json");
   return async (action, params = {}) => {
-    const req = request({ socketPath, method: "POST", path: "/admin/v1/telegram",
+    const req = request({ socketPath, method: "POST", path: "/admin/v1/bindings",
       signal: AbortSignal.timeout(30000), headers: {
         Authorization: "Bearer " + token, "Content-Type": "application/json",
       } });
     const response = once(req, "response");
-    req.end(JSON.stringify({ action, profile: config.gate.profile, owner: config.ownerId, bot, ...params }));
+    const account = accountKey(bot, config.ownerId);
+    const fields = action === "attach"
+      ? { threadId: params.threadId, ...prepareLink(bot, config.ownerId, params) } : params;
+    req.end(JSON.stringify({ action, profile: config.gate.profile, server: "telegram", account, ...fields }));
     const [res] = await response;
     let raw = "";
     for await (const chunk of res) raw += chunk;
     const data = JSON.parse(raw);
-    if (data.error === "thread_busy" || data.error === "telegram_detaching")
+    if (data.error === "thread_busy" || data.error === "binding_detaching")
       throw Error("Тред занят. Повторите команду share или attach, когда он освободится.");
     if (res.statusCode !== 200) throw Error("Gate " + data.error);
+    if (action === "list") return resolveLinks(bot, config.ownerId, data);
+    if (action === "attach") return resolveLinks(bot, config.ownerId, [data])[0];
     return data;
   };
 }

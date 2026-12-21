@@ -1,5 +1,6 @@
 import { help, trigger, verifyGroup, welcome } from "./groups.mjs";
 import { incoming } from "./media.mjs";
+import { Typing } from "./typing.mjs";
 import { Delivery, isTerminal } from "./delivery.mjs";
 import { ApiError, permanent } from "./errors.mjs";
 import { openStore, ref, remember } from "./store.mjs";
@@ -90,7 +91,7 @@ export class Bridge {
       } else {
         const mode = m.body.trim().split(/\s+/).slice(1).join(" ");
         if (mode === "mention" || mode === "all") {
-          await this.api.session(session, "/telegram-mode", key, { mode });
+          this.api.setMode(group.route, mode);
           group.mode = mode;
           await this.delivery.send(target, "Режим " + mode);
         } else await this.delivery.send(target, "/mode all или /mode mention");
@@ -278,10 +279,7 @@ export class Bridge {
     }
     const data = { text: m.body, author: { id: m.from.id, name: m.from.first_name },
       messageId: m.message_id };
-    if (group) {
-      data.author.role = m.from.id === this.api.owner ? "owner" : "member";
-      data.author.name = [m.from.first_name, m.from.last_name].filter(Boolean).join(" ");
-    }
+    if (group) data.author.name = [m.from.first_name, m.from.last_name].filter(Boolean).join(" ");
     if (m.media_group_id) data.mediaGroupId = m.media_group_id;
     if (m.reply) {
       const prior = ref(this.db, session, m.reply.messageId);
@@ -310,10 +308,14 @@ export class Bridge {
         data.text = text;
       }
     } else remember(this.db, session, m.message_id);
-    await this.api.session(session, "/messages", key, {
-      type: "user.message",
-      data,
-    });
+    const event = { type: "user.message", data };
+    if (this.api.owner) {
+      const sender = { id: String(m.from.id), role: m.from.id === this.api.owner ? "owner" : "member" };
+      return this.api.session(session, "/adapter-messages", key, {
+        metadata: { sender, messageId: String(m.message_id) }, data: event,
+      });
+    }
+    return this.api.session(session, "/messages", key, event);
   }
 
   async page(s) {
@@ -321,8 +323,12 @@ export class Bridge {
     if (paused()) return false;
     let events;
     try {
-      ({ events } = await this.api.session(s, "/events?after=" + s.seq + "&wait=20"));
+      s.typing ??= new Typing(await this.api.session(s, ""));
+      if (paused()) return false;
+      const wait = s.typing.waitSeconds();
+      ({ events } = await this.api.session(s, "/events?after=" + s.seq + "&wait=" + wait));
     } catch (e) {
+      s.typing = undefined;
       if (!(e instanceof ApiError) || e.service !== "Gate" || ![401,403,404].includes(e.status)) throw e;
       if (s.shared) {
         this.groups.delete(s.chat);
@@ -338,6 +344,8 @@ export class Bridge {
       this.forget(s.id);
       return false;
     }
+    s.typing.observe(events);
+    void s.typing.refresh(this.api, s);
     for (const event of events) {
       if (paused()) return false;
       if (event.seq <= s.seq) continue;

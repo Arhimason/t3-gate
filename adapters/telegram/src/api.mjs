@@ -1,3 +1,4 @@
+import { accountKey, resolveLinks, setMode } from "./links.mjs";
 import { transcriber } from "./transcription.mjs";
 import { openAsBlob, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -86,11 +87,13 @@ export function client(config) {
   return {
     owner: config.ownerId,
     groupSpeech: !!recognize && config.transcription.scope === "all",
-    groups: bot => call("/telegram?" + new URLSearchParams({
-      bot, owner: config.ownerId, profile: gate.profile,
-    }), grant),
+    setMode,
+    groups: async bot => resolveLinks(bot, config.ownerId, await call("/bindings?" + new URLSearchParams({
+      account: accountKey(bot, config.ownerId), server: "telegram", profile: gate.profile,
+    }), grant)),
     create: key => call("", grant, key, { profile: gate.profile }),
-    session: (s, path, key, data) => call("/" + s.id + path, s.token, key, data),
+    session: (s, path, key, data) => call("/" + s.id + path,
+      path === "/adapter-messages" ? grant : s.token, key, data),
     async receive(s, key, item) {
       const meta = await this.telegram("getFile", { file_id: item.file_id });
       if (meta.file_size > 20_000_000) throw new ApiError("Telegram", 413);
@@ -126,7 +129,7 @@ export function client(config) {
           body.append(upload.field ?? "document", upload.blob, upload.filename);
       }
       const res = await fetch("https://api.telegram.org/bot" + token + "/" + method, {
-        method: "POST", redirect: "error", signal: AbortSignal.timeout(file ? 120000 : 40000),
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(method === "sendChatAction" ? 3000 : file ? 120000 : 40000),
         headers: file ? {} : { "Content-Type": "application/json" }, body,
       });
       const reply = await res.json().catch(e => {
