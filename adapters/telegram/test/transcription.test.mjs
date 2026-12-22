@@ -80,7 +80,7 @@ test("voice and round video upload unchanged, STT receives only audio, failures 
     files[kind] = readFileSync(path);
   }
   const uploads = [], recognitions = [], messages = [];
-  let status = 200;
+  let status = 200, suspended = false, downloads = 0;
   const server = createServer(async (req,res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -95,7 +95,11 @@ test("voice and round video upload unchanged, STT receives only audio, failures 
       res.end(JSON.stringify({text:" распознано "}));
       return;
     }
-    if (req.url === "/v1/sessions/a/artifacts") {
+    if (req.url === "/v1/sessions/a") {
+      assert.equal(req.method,"GET");
+      assert.equal(req.headers.authorization,"Bearer token");
+      res.end(JSON.stringify({inboundSuspended:suspended,threadDeleted:false}));
+    } else if (req.url === "/v1/sessions/a/artifacts") {
       uploads.push(body);
       res.end(JSON.stringify({id:"file-"+uploads.length, size:body.length}));
     } else if (req.url === "/v1/sessions/a/messages") {
@@ -113,8 +117,14 @@ test("voice and round video upload unchanged, STT receives only audio, failures 
   const api = client({ routes, botTokenFile: join(dir,"bot"),
     gate:{origin,grantFile:join(dir,"grant"),profile:"telegram"},
     transcription:{enabled:true,baseUrl:origin+"/openai/v1/",keyFile:join(dir,"speech")} });
+  const replies = [];
   api.telegram = async (method,data) => {
+    if (method === "sendMessage") {
+      replies.push(data.text);
+      return {message_id:100};
+    }
     assert.equal(method,"getFile");
+    downloads++;
     return {file_path:data.file_id};
   };
   t.mock.method(globalThis,"fetch",async url => new Response(files[url.split("/").at(-1)]));
@@ -129,6 +139,11 @@ test("voice and round video upload unchanged, STT receives only audio, failures 
   status = 401;
   await bridge.consume(update(4,"voice",1));
   await bridge.consume(update(5,"voice",1201));
+  suspended = true;
+  await bridge.consume(update(6,"voice",1));
+  assert.equal(downloads,5);
+  assert.equal(replies.length,1);
+  assert.match(replies[0],/приостановлен/i);
   assert.equal(recognitions.length,4);
   for (const item of recognitions) assert.deepEqual(item,{
     auth:"Bearer separate-key",fields:["model","language","file"],model:"gigaam-v4-rnnt",

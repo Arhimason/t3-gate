@@ -74,9 +74,21 @@ function part(file) {
 
 export function mediaPlan(items, group = true) {
   const files = items.map(part);
-  const compatible = files.every(f => ["photo", "video"].includes(f.kind)) ||
-    ["audio", "document"].some(kind => files.every(f => f.kind === kind));
-  if (group && compatible && files.length >= 2 && files.length <= 10) return [{ album: files }];
+  if (group && files.length > 1) {
+    const family = kind => ["photo", "video"].includes(kind) ? "visual" :
+      ["audio", "document"].includes(kind) ? kind : null;
+    const parts = [];
+    // Group adjacent compatible files without reordering a mixed message.
+    for (let i = 0; i < files.length;) {
+      const type = family(files[i].kind);
+      let end = i + 1;
+      while (type && end < files.length && end - i < 10 && family(files[end].kind) === type) end++;
+      if (end > i + 1) parts.push({ album: files.slice(i, end) });
+      else parts.push(...mediaPlan([items[i]], false));
+      i = end;
+    }
+    return parts;
+  }
   // Video notes have no caption field.
   return files.flatMap(f => f.kind === "video_note" && f.caption
     ? [{ ...f, caption: undefined }, { text: f.caption }] : [f]);

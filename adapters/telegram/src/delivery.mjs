@@ -1,31 +1,10 @@
 import { permanent } from "./errors.mjs";
 import { mediaPlan, album, methods } from "./media.mjs";
 import { plan, settings, textPlan } from "./messages.mjs";
-import { ref, remember } from "./store.mjs";
+import { cacheAlbum, ref, remember } from "./store.mjs";
 
-const ends = new Map([
-  ["session.finished", "Сессия завершена."],
-  ["session.failed", "Ошибка сессии."],
-  ["session.cancelled", "Сессия отменена."],
-  ["session.expired", "Срок сессии истёк."],
-  ["session.revoked", "Доступ к сессии отозван."],
-]);
-
-// Only the local adapter decides how and where to display a public payload.
-export function render({ type, data }) {
-  if (ends.has(type)) {
-    const summary = typeof data?.summary === "string" ? data.summary : "";
-    return [data?.result === "failure" ? "Задача завершилась с ошибкой." : ends.get(type), summary]
-      .filter(Boolean).join("\n");
-  }
-  if (type !== "message" && type !== "agent.message") return;
-  const text = typeof data === "string" ? data : data?.text;
-  return typeof text === "string" && text.trim() ? text : JSON.stringify(data);
-}
-
-export function isTerminal(event) {
-  return ends.has(event.type);
-}
+import { render, replyTarget } from "../../shared/events.mjs";
+export { render, isTerminal } from "../../shared/events.mjs";
 
 function target({ chat, topic }, replyTo) {
   return { chat_id: chat, ...(topic ? { message_thread_id: topic } : {}),
@@ -49,7 +28,7 @@ export class Delivery {
     const params = target(s, part.replyTo);
     if (part.markdown !== undefined)
       return this.api.telegram("sendRichMessage", { ...params, rich_message: { markdown: part.markdown } });
-    if (part.text !== undefined) return this.send(s, part.text, part.replyTo);
+    if (part.text !== undefined) return this.api.telegram("sendMessage", { ...params, text: part.text, link_preview_options: { is_disabled: true } });
     if (part.album) return album(this.api, s, params, part.album);
     if (part.caption) params.caption = part.caption;
     if (part.content !== undefined) {
@@ -76,7 +55,8 @@ export class Delivery {
         const rich = this.rich && (typeof data === "string" || typeof data?.text === "string");
         parts = textPlan(text, data, this.options, rich);
       }
-      if (ref(this.db, s, data?.replyTo)) parts[0].replyTo = data.replyTo;
+      const replyTo = replyTarget(event);
+      if (ref(this.db, s, replyTo)) parts[0].replyTo = replyTo;
       this.db.prepare("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,0)").run(s.id, seq, JSON.stringify(parts));
     }
     // One ordered reader per session. A single durable index acknowledges the prefix.
@@ -87,6 +67,11 @@ export class Delivery {
       try {
         const result = await this.dispatch(s, part);
         const sent = Array.isArray(result) ? result : [result];
+        if (part.album && sent[0]?.media_group_id && sent.length === part.album.length) {
+          cacheAlbum(this.db,s,sent[0].from?.id,sent[0].media_group_id,sent.map((m,i) => ({
+            messageId:m.message_id, caption:part.album[i].caption, meta:{kind:part.album[i].kind},
+          })));
+        }
         sent.forEach((m, n) => remember(this.db, s, m?.message_id, part.album?.[n]?.id ?? part.id));
       } catch (e) {
         if (!permanent(e)) throw e;

@@ -1,9 +1,10 @@
 import { help, trigger, verifyGroup, welcome } from "./groups.mjs";
-import { incoming } from "./media.mjs";
+import { excerpt, fitContext, replyContext, resolveReply } from "./context.mjs";
 import { Typing } from "../../shared/typing.mjs";
+import { RejectionNotices, sessionStatus } from "../../shared/events.mjs";
 import { Delivery, isTerminal } from "./delivery.mjs";
 import { ApiError, permanent } from "./errors.mjs";
-import { openStore, ref, remember } from "./store.mjs";
+import { openStore, cacheAlbum, remember } from "./store.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
 function route(m) {
@@ -11,6 +12,8 @@ function route(m) {
 }
 
 export class Bridge {
+  notices = new RejectionNotices();
+  retryGroups = new Map();
   constructor(file, routes, api, bot, messages) {
     this.groups = new Map();
     this.routes = routes;
@@ -25,14 +28,20 @@ export class Bridge {
     }
   }
 
-  async syncGroups() {
+  async syncGroups(updates = []) {
     if (!this.api.owner) return;
     const list = await this.api.groups(this.bot.id);
+    for (const id of this.retryGroups.keys())
+      if (!list.some(g => g.id === id)) this.retryGroups.delete(id);
     const existing = this.db.prepare("SELECT * FROM shared").all();
     for (const row of existing) {
       if (!list.some(g => g.id === row.id && g.chat === row.chat)) this.forget(row.id);
     }
     for (const g of list) {
+      // A missing chat should not produce a failing getChat on every poll.
+      // A new update from that chat is a reason to recheck access immediately.
+      if (this.retryGroups.get(g.id) > Date.now() &&
+          !updates.some(u => u.message?.chat?.id === g.chat)) continue;
       if (this.routes.some(r => r.chat === g.chat)) {
         console.warn("Shared group conflicts with a static route");
         continue;
@@ -70,11 +79,13 @@ export class Bridge {
           await this.api.telegram("pinChatMessage", { chat_id: g.chat, message_id: message, disable_notification: true });
           this.db.prepare("UPDATE shared SET pinned=1 WHERE id=?").run(g.id);
         }
+        this.retryGroups.delete(g.id);
         this.groups.set(g.chat, g);
       } catch (err) {
         this.groups.delete(g.chat);
         if (err instanceof ApiError && !permanent(err)) throw err;
-        console.warn("Group paused", g.chat, err instanceof ApiError ? err.message : "Check group, owner and bot permissions");
+        if (permanent(err)) this.retryGroups.set(g.id, Date.now() + 60_000);
+        console.warn("Group paused", g.chat, err instanceof ApiError ? err.code ?? err.message : "Check group, owner and bot permissions");
       }
     }
   }
@@ -104,7 +115,7 @@ export class Bridge {
     }
     if (action === "ask") {
       m.body = m.body.replace(/^\/ask(?:@\w+)?\s*/, "");
-      if (m.body || m.files.length) return true;
+      if (m.body || m.files.length || m.reply) return true;
     }
     if (action) {
       await this.delivery.send(target, help);
@@ -123,12 +134,16 @@ export class Bridge {
   }
 
   forget(id) {
+    this.retryGroups.delete(id);
+    this.notices.last.delete(id);
     const row = this.db.prepare("SELECT chat FROM shared WHERE id=?").get(id);
     if (row) {
       this.groups.delete(row.chat);
       this.db.prepare("DELETE FROM albums WHERE chat=?").run(row.chat);
       this.db.prepare("DELETE FROM shared WHERE id=?").run(id);
     }
+    this.db.prepare("DELETE FROM album_cache WHERE session=?").run(id);
+    this.db.prepare("DELETE FROM reply_receipts WHERE session=?").run(id);
     this.db.prepare("DELETE FROM speech_receipts WHERE session=?").run(id);
     this.db.prepare("DELETE FROM message_refs WHERE session=?").run(id);
     this.db.prepare("DELETE FROM deliveries WHERE session=?").run(id);
@@ -147,17 +162,23 @@ export class Bridge {
   // Only the bot's own replies and authorized participants can contribute quoted text.
   reply(m) {
     const prior = m.reply_to_message;
-    if (!prior || prior.chat?.id !== m.chat.id || route(prior).topic !== route(m).topic ||
+    if (!prior) return replyContext(m);
+    if (prior.chat?.id !== m.chat.id || route(prior).topic !== route(m).topic ||
         !(prior.from?.id === this.bot.id || this.allowed(prior))) return;
-    return { messageId: prior.message_id, authorId: prior.from.id,
-      text: incoming(prior).text.slice(0, 2000), quote: m.quote?.text?.slice(0, 1024) };
+    return replyContext(m,prior);
+  }
+
+  clearReceipts(updateId) {
+    this.db.prepare("DELETE FROM speech_receipts WHERE updateId=?").run(updateId);
+    this.db.prepare("DELETE FROM reply_receipts WHERE updateId=?").run(updateId);
   }
 
   async consume(update) {
     if (update.update_id < this.offset()) return;
     const m = update.message;
     if (this.allowed(m)) {
-      const { text, files } = incoming(m);
+      const { text, files, forwardedFrom } = excerpt(m);
+      const raw = m.text ?? m.caption ?? text;
       const dest = route(m);
       if (files.length && m.media_group_id) {
         const batch = JSON.stringify([dest.chat, dest.topic, m.from.id, m.media_group_id]);
@@ -165,8 +186,8 @@ export class Bridge {
         const items = prior ? JSON.parse(prior.items) : [];
         if (!items.some(item => item.message_id === m.message_id))
           items.push({ message_id: m.message_id, date: m.date, binding: this.groups.get(dest.chat)?.id,
-            chat: { id: dest.chat, type: m.chat.type }, from: { id: m.from.id, first_name: m.from.first_name },
-            files, caption: text, reply: this.reply(m), media_group_id: m.media_group_id });
+            chat: { id: dest.chat, type: m.chat.type }, from: { id: m.from.id, first_name: m.from.first_name, last_name: m.from.last_name },
+            files, caption: text, raw, forwardedFrom, reply: this.reply(m), media_group_id: m.media_group_id });
         // The cursor and the buffer must survive a crash together.
         this.db.exec("BEGIN");
         try {
@@ -181,14 +202,15 @@ export class Bridge {
         }
       } else if (text || files.length) {
         await this.flushAlbums(dest);
-        await this.accept(dest, { ...m, files, body: text, reply: this.reply(m) }, update.update_id);
+        await this.accept(dest, { ...m, files, raw, forwardedFrom, body: text, reply: this.reply(m) }, update.update_id);
       }
     }
     this.db.prepare("UPDATE cursor SET next=?").run(update.update_id + 1);
-    this.db.prepare("DELETE FROM speech_receipts WHERE updateId=?").run(update.update_id);
+    this.clearReceipts(update.update_id);
   }
 
   async flushAlbums(dest, until = Date.now()) {
+    this.db.prepare("DELETE FROM album_cache WHERE expires<=?").run(Date.now());
     const rows = dest ? this.db.prepare("SELECT * FROM albums WHERE chat=? AND topic=? ORDER BY firstUpdate")
       .all(dest.chat, dest.topic) : this.db.prepare("SELECT * FROM albums WHERE due<=? ORDER BY firstUpdate").all(until);
     for (const row of rows) {
@@ -198,12 +220,15 @@ export class Bridge {
         // Freeze the set before uploading. Retry this exact set before polling again.
         this.db.prepare("UPDATE albums SET due=0 WHERE batch=?").run(row.batch);
         const files = items.flatMap(item => item.files.map(file =>
-          ({ ...file, caption: item.caption, messageId: item.message_id })));
+          ({ ...file, caption: item.caption, forwardedFrom:item.forwardedFrom, messageId: item.message_id })));
         const body = items.map(item => item.caption).filter(Boolean).join("\n");
-        await this.accept({ chat: row.chat, topic: row.topic }, { ...m, body, files }, row.firstUpdate);
+        const raw = items.map(item => item.raw ?? item.caption).filter(Boolean).join("\n");
+        const reply = items.find(item => item.reply)?.reply;
+        const forwarded = items.some(item => item.forwardedFrom);
+        await this.accept({ chat: row.chat, topic: row.topic }, { ...m, body, raw, reply, files, forwarded }, row.firstUpdate);
       }
       this.db.prepare("DELETE FROM albums WHERE batch=?").run(row.batch);
-      this.db.prepare("DELETE FROM speech_receipts WHERE updateId=?").run(row.firstUpdate);
+      this.clearReceipts(row.firstUpdate);
     }
   }
 
@@ -214,9 +239,12 @@ export class Bridge {
       if (!permanent(e)) throw e;
       let text;
       if (e.service === "Gate") {
-        text = e.code === "artifacts_disabled" ? "Приём файлов отключён в этом профиле Gate."
+        const group = this.groups.get(target.chat);
+        const refusal = this.notices.uploadError(group?.id, e, "tg:" + updateId, group?.mode);
+        if (refusal === "") return;
+        text = refusal ?? (e.code === "artifacts_disabled" ? "Приём файлов отключён в этом профиле Gate."
           : e.code === "file_too_large" && e.limit ? "Gate принимает файлы до " + e.limit / 1_000_000 + " МБ."
-          : "Gate отклонил запрос (" + e.status + "). Проверьте /status.";
+          : "Gate отклонил запрос (" + e.status + "). Проверьте /status.");
       } else if (m.files.length) {
         text = e.status === 413 ? "Telegram позволяет скачать файл до 20 МБ."
           : "Не удалось получить вложение из Telegram.";
@@ -241,9 +269,9 @@ export class Bridge {
   }
 
   async input(target, m, updateId) {
-    if (m.files.some(item => item.file_size > 20_000_000)) throw new ApiError("Telegram", 413);
-    const ask = this.groups.has(target.chat) && /^\/ask(?:@|\s|$)/.test(m.body);
-    const cmd = (m.text ?? (ask ? m.body : "")).match(/^\/(\w+)(?:@(\w+))?(?:\s|$)/);
+    const ask = this.groups.has(target.chat) && /^\/ask(?:@|\s|$)/.test(m.raw ?? m.body);
+    const commandText = m.forwardedFrom || m.forwarded ? "" : m.text ?? (ask ? m.raw ?? m.body : "");
+    const cmd = commandText.match(/^\/(\w+)(?:@(\w+))?(?:\s|$)/);
     if (cmd?.[2] && cmd[2].toLowerCase() !== this.bot.username.toLowerCase()) return;
     const action = cmd?.[1];
     const key = "tg:" + this.bot.id + ":" + updateId;
@@ -255,9 +283,12 @@ export class Bridge {
       const member = await this.api.telegram("getChatMember", { chat_id: chat, user_id: m.from.id });
       if (!["creator", "administrator", "member"].includes(member.status) &&
           !(member.status === "restricted" && member.is_member)) return;
+      // Remember observed parts before the mention filter, without downloading anything.
+      cacheAlbum(this.db,session,m.from.id,m.media_group_id,m.files);
       if (action !== "status" && !await this.groupInput(group, session, target, m, action, key)) return;
     } else if (action === "help" || (action && !["start","new","finish","cancel","status"].includes(action)))
       return this.delivery.send(target, "/start или /new — открыть сессию. /status — состояние. /finish — завершить. /cancel — отменить.");
+    if (m.files.some(item => item.file_size > 20_000_000)) throw new ApiError("Telegram", 413);
     if (!session && ["status","finish","cancel"].includes(action))
       return this.delivery.send(target, "Нет активной сессии. Отправьте /start или текст.");
     if (!session) {
@@ -271,7 +302,7 @@ export class Bridge {
       return this.delivery.send(target, "Сессия подключена. Отправьте сообщение агенту.");
     if (action === "status") {
       const state = await this.api.session(session, "");
-      return this.delivery.send(target, "Сессия " + state.state + " · агент " + state.agentState);
+      return this.delivery.send(target, sessionStatus(state));
     }
     if (action === "finish" || action === "cancel") {
       await this.api.session(session, "/" + action, key);
@@ -280,12 +311,21 @@ export class Bridge {
     const data = { text: m.body, author: { id: m.from.id, name: m.from.first_name },
       messageId: m.message_id };
     if (group) data.author.name = [m.from.first_name, m.from.last_name].filter(Boolean).join(" ");
-    if (m.media_group_id) data.mediaGroupId = m.media_group_id;
+    if (m.media_group_id) {
+      data.mediaGroupId = m.media_group_id;
+      if (!group) cacheAlbum(this.db,session,m.from.id,m.media_group_id,m.files);
+    } else if (m.forwardedFrom) data.forwardedFrom = m.forwardedFrom;
+    let checked = false;
+    const check = async () => {
+      if (!checked) await this.api.checkMedia?.(session);
+      checked = true;
+    };
     if (m.reply) {
-      const prior = ref(this.db, session, m.reply.messageId);
-      data.replyTo = { ...m.reply, ...(prior?.artifact ? { artifactId: prior.artifact } : {}) };
+      data.replyTo = await resolveReply(this.db,session,m.reply,updateId,check,
+        (item,i) => this.receive(session,updateId,-1-i,key+":reply:"+i,item));
     }
     if (m.files.length) {
+      await check();
       data.attachments = [];
       const speech = [];
       for (const [index, item] of m.files.entries()) {
@@ -293,6 +333,7 @@ export class Bridge {
         const { id, filename, mimeType, size, transcript } = await this.receive(session, updateId, index, fileKey, item);
         const messageId = item.messageId ?? m.message_id;
         const attachment = { id, filename, mimeType, size, messageId, ...item.meta,
+          ...(item.forwardedFrom && {forwardedFrom:item.forwardedFrom}),
           ...(item.caption ? { caption: item.caption } : {}) };
         if (transcript !== undefined) attachment.transcribed = false;
         if (transcript) speech.push({ attachment, transcript });
@@ -308,6 +349,7 @@ export class Bridge {
         data.text = text;
       }
     } else remember(this.db, session, m.message_id);
+    fitContext(data);
     const event = { type: "user.message", data };
     if (this.api.owner) {
       const sender = { id: String(m.from.id), role: m.from.id === this.api.owner ? "owner" : "member" };
@@ -351,11 +393,12 @@ export class Bridge {
     for (const event of events) {
       if (paused()) return false;
       if (event.seq <= s.seq) continue;
-      if (s.shared && ["message","artifact","artifact.album"].includes(event.type)) {
+      const muted = this.notices.muted(s.id, event, this.groups.get(s.chat)?.mode);
+      if (!muted && s.shared && ["message","message.rejected","artifact","artifact.album"].includes(event.type)) {
         await verifyGroup(this.api, this.bot, this.api.owner, s.chat);
         if (paused()) return false;
       }
-      if (!await this.delivery.deliver(s, event, paused)) return false;
+      if (!muted && !await this.delivery.deliver(s, event, paused)) return false;
       if (isTerminal(event)) {
         this.forget(s.id);
         return false;
@@ -401,7 +444,7 @@ export class Bridge {
       const updates = await this.api.telegram("getUpdates", {
         offset: this.offset(), timeout: waiting ? 1 : this.api.owner ? 3 : 25, allowed_updates: ["message"],
       });
-      if (updates.length) await this.syncGroups();
+      if (updates.length) await this.syncGroups(updates);
       for (const update of updates) {
         try {
           await this.consume(update);

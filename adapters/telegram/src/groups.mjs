@@ -20,7 +20,7 @@ export const welcome = "К группе подключён существующ�
   "История T3 сюда не копируется. Приглашайте только доверенных людей.\n" + help;
 
 export function trigger(m, bot) {
-  if (m.reply_to_message?.from?.id === bot.id) return true;
+  if ((m.reply_to_message?.from?.id ?? m.reply?.authorId) === bot.id) return true;
   const name = "@" + bot.username.toLowerCase();
-  return m.body.toLowerCase().split(/[^@a-z0-9_]+/).includes(name);
+  return (m.raw ?? m.body).toLowerCase().split(/[^@a-z0-9_]+/).includes(name);
 }

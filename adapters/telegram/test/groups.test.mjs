@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { share } from "../src/cli.mjs";
 import { Bridge } from "../src/bridge.mjs";
+import { ApiError } from "../src/errors.mjs";
 import { verifyGroup } from "../src/groups.mjs";
 
 const bot = { id: 11, username: "our_bot" };
@@ -48,6 +49,28 @@ function fixture(t) {
     message: {date:6,chat,from:{id:author,first_name:"A",last_name:"B"},text,message_id:id,...extra}});
   return {api,b,next,sent,requests,send};
 }
+
+test("rejections reply only to known group messages, throttle all mode and keep the cursor", async t => {
+  const { api,b,send,sent,next } = fixture(t);
+  await b.syncGroups();
+  await send(1, "one");
+  await send(2, "two");
+  sent.length = 0;
+  const refused = (seq, reason, sourceMessageId) => ({ seq, type: "message.rejected",
+    data: { reason, sourceMessageId, retryable: false, text: "private reason" } });
+  api.session = async () => ({ events: [refused(1,"inbound_suspended","1"),refused(2,"inbound_suspended","2"),
+    refused(3,"thread_archived","777"),{seq:4,type:"message.dispatched"},refused(5,"thread_archived","2")] });
+  await b.page(b.active()[0]);
+  assert.deepEqual(sent.map(m => m.reply_parameters?.message_id), [1,undefined,2]);
+  assert.match(sent[0].text, /приостановлен/);
+  assert.match(sent[1].text, /архив/);
+  assert.doesNotMatch(JSON.stringify(sent), /private reason/);
+  const fresh = await next();
+  const s = fresh.active()[0];
+  assert.equal(s.seq, 5);
+  await fresh.page(s);
+  assert.equal(sent.length, 3);
+});
 
 test("group members, owner commands, mention/reply and restart never spawn or finish a thread", async t => {
   const {api,b,next,sent,requests,send} = fixture(t);
@@ -119,9 +142,10 @@ test("share checks first, creates only once, attach checks owner, private group 
     },
     create: async (owner,b,id,title,done) => { log.push(done ? "done" : "create"); return chat.id; },
   };
-  const first = await share(deps,"thread",{mode:"all"});
+  const first = await share(deps,"thread",{mode:"all",deliveryPolicy:{allowSettled:true}});
   assert.equal(first.chat, chat.id);
-  assert.deepEqual(await share(deps,"thread",{}),first);
+  assert.deepEqual(first.deliveryPolicy,{allowSettled:true});
+  assert.deepEqual(await share(deps,"thread",{deliveryPolicy:{allowSettled:false}}),first);
   assert.deepEqual(log,["list","check","create","attach","done","list"]);
   await assert.rejects(share(deps,"thread",{chat:-100999}), /already connected/);
   await assert.rejects(verifyGroup(api,bot,55,chat.id), /creator/);
@@ -174,6 +198,9 @@ test("local CLI reports busy before getMe, and accepts a negative chat argument"
   for (const args of [["share","abc"],["attach","abc","--chat","-100123"]]) {
     await assert.rejects(promisify(execFile)(join(import.meta.dirname, "../t3-tg"),["--config",config,...args],{timeout:5000}),/Тред занят/);
   }
+  for (const args of [["share","abc","--settled","yes"],["list","--snoozed","allow"]]) {
+    await assert.rejects(promisify(execFile)(join(import.meta.dirname,"../t3-tg"),["--config",config,...args]),/allow\|deny/);
+  }
   assert.deepEqual(actions,["list","check","list","check"]);
 });
 
@@ -195,6 +222,31 @@ test("group speech runs only after membership and mention checks", async t => {
   await send(5,undefined,55,{video_note:{file_id:"n",duration:10}});
   assert.equal(calls,2);
   assert.equal(requests.at(-1).data.data.data.attachments[0].kind,"video_note");
+});
+
+test("missing groups retry on a timer or a new update without dropping their bindings", async t => {
+  const { api, b, sent } = fixture(t);
+  await b.syncGroups();
+  const telegram = api.telegram;
+  const start = Date.now();
+  let now = start + 61_000, checks = 0;
+  t.mock.method(Date,"now",()=>now);
+  api.telegram = async (method,params) => {
+    if (method === "getChat" && ++checks < 3) throw new ApiError("Telegram",400);
+    return telegram(method,params);
+  };
+  await b.syncGroups();
+  assert.deepEqual(b.active(),[]);
+  await b.syncGroups([{message:{chat:{id:chat.id-1}}}]);
+  assert.equal(checks,1);
+  now += 60_000;
+  await b.syncGroups();
+  assert.equal(checks,2);
+  await b.syncGroups([{message:{chat}}]);
+  assert.equal(checks,3);
+  assert.equal(b.active()[0].id,group.id);
+  assert.equal(sent.filter(m=>m.method==="pinChatMessage").length,1);
+  assert.equal(b.retryGroups.size,0);
 });
 
 test("a paused group resumes the unsent suffix of a multipart reply after restart", async t => {
@@ -234,4 +286,90 @@ test("shared thread activity needs no incoming message and stops when the bindin
   };
   assert.equal(await b.page(reader), false);
   assert.equal(sent.length, 1);
+});
+
+test("ignored albums are lazy, survive restart, preserve repeats, expire and never cross bindings",async t=>{
+  const {api,b,next,send,requests}=fixture(t);
+  api.list[0].mode="mention";
+  const downloads=[];
+  api.receive=async(s,key,item)=>{
+    downloads.push(item.file_id);
+    return {id:"gate-"+downloads.length};
+  };
+  await b.syncGroups();
+  const piece=id=>({message_id:id,media_group_id:"album",photo:[{file_id:"same"}],
+    caption:"photo "+id,forward_origin:{type:"channel",chat:{id:-66,username:"news"},message_id:id}});
+  for(let i=1;i<=7;i++) await send(i,undefined,55,piece(i));
+  await b.flushAlbums(undefined,Date.now()+2000);
+  assert.equal(requests.length,0);
+  assert.equal(downloads.length,0);
+  const fresh=await next();
+  const reply={reply_to_message:{chat,date:6,from:{id:55},...piece(4)}};
+  await send(8,"unrelated",42,reply);
+  assert.equal(downloads.length,0);
+  const original=api.session;
+  api.session=async(...args)=>{await original(...args);throw Error("lost");};
+  await assert.rejects(send(9,"/ask compare",42,reply),/lost/);
+  assert.equal(downloads.length,7);
+  const first=requests[0].data.data.data.replyTo;
+  assert.equal(first.albumScope,"observed");
+  assert.deepEqual(first.attachments.map(f=>f.messageId),[1,2,3,4,5,6,7]);
+  assert.equal(first.attachments[2].caption,"photo 3");
+  assert.equal(first.attachments[2].forwardedFrom.url,"https://t.me/news/3");
+  assert.ok(!JSON.stringify(first).includes("same"));
+  api.session=original;
+  fresh.db.exec("UPDATE album_cache SET expires=0");
+  const restarted=await next();
+  await send(9,"/ask compare",42,reply);
+  assert.deepEqual(requests[1],requests[0]);
+  await send(10,"/ask compare",42,reply);
+  assert.equal(requests[2].data.data.data.replyTo.albumScope,"single");
+  assert.equal(downloads.length,7);
+  assert.equal(restarted.db.prepare("SELECT count(*) n FROM album_cache").get().n,0);
+  await send(11,undefined,55,piece(11));
+  await restarted.flushAlbums(undefined,Date.now()+2000);
+  assert.equal(restarted.db.prepare("SELECT count(*) n FROM album_cache").get().n,1);
+  api.list=[{...group,id:"new"}];
+  await restarted.syncGroups();
+  assert.equal(restarted.db.prepare("SELECT count(*) n FROM album_cache").get().n,0);
+});
+
+test("forwarded owner commands cannot change settings, album replies trigger mention mode",async t=>{
+  const {api,b,send,requests}=fixture(t);
+  await b.syncGroups();
+  await send(1,"/disconnect",42,{forward_origin:{type:"user",sender_user:{id:9,first_name:"Other"}}});
+  assert.equal(requests[0].path,"/adapter-messages");
+  assert.equal(requests[0].data.data.data.forwardedFrom.id,9);
+  await send(2,"/mode mention",42);
+  await send(3,undefined,55,{media_group_id:"1",photo:[{file_id:"file"}]});
+  await send(4,undefined,55,{media_group_id:"1",photo:[{file_id:"file"}],
+    reply_to_message:{chat,from:bot,message_id:12,text:"bot"}});
+  await b.flushAlbums(undefined,Date.now()+2000);
+  assert.equal(requests[1].data.data.data.attachments.length,2);
+  assert.equal(requests[1].data.data.data.replyTo.messageId,12);
+  assert.equal(api.list.length,1);
+});
+
+test("an interrupted reply resumes its original album after cache expiry", async t => {
+  const { api, b, send, next, requests } = fixture(t);
+  api.list[0].mode = "mention";
+  await b.syncGroups();
+  const photo = id => ({ media_group_id: "batch", photo: [{ file_id: "file" + id }] });
+  for (const id of [1, 2, 3]) await send(id, undefined, 55, photo(id));
+  const reply = { reply_to_message: { chat, date: 6, from: { id: 55 }, message_id: 3, ...photo(3) } };
+  const uploads = [];
+  api.receive = async (s, key, item) => {
+    uploads.push([key, item.file_id]);
+    if (uploads.length === 2) throw new ApiError("Telegram", 429);
+    return { id: "saved-" + item.file_id };
+  };
+  await assert.rejects(send(4, "/ask compare", 42, reply), { status: 429 });
+  b.db.exec("UPDATE album_cache SET expires=0");
+  const restarted = await next();
+  await send(4, "/ask compare", 42, reply);
+  assert.deepEqual(uploads.map(u => u[1]), ["file1", "file2", "file2", "file3"]);
+  assert.deepEqual(uploads[1], uploads[2]);
+  const result = requests[0].data.data.data.replyTo;
+  assert.deepEqual(result.attachments.map(a => a.id), ["saved-file1", "saved-file2", "saved-file3"]);
+  assert.equal(restarted.db.prepare("SELECT count(*) n FROM reply_receipts").get().n, 0);
 });

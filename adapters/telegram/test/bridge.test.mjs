@@ -10,6 +10,8 @@ import { once } from "node:events";
 import { ApiError } from "../src/errors.mjs";
 import { render } from "../src/delivery.mjs";
 import { Bridge } from "../src/bridge.mjs";
+import { cacheAlbum, cachedAlbum } from "../src/store.mjs";
+import { fitContext } from "../src/context.mjs";
 import { client } from "../src/api.mjs";
 
 const routes = [{ chat: -10, users: [42] }];
@@ -369,6 +371,12 @@ test("file roundtrip through real Gate HTTP, stdio MCP, restart and multipart Te
   t.after(() => f.close());
   const item = update(3);
   item.message.document = { file_id: "tg-id", file_name: "Вход.pdf", mime_type: "application/pdf" };
+  const prior = update(2).message;
+  prior.photo = [{ file_id: "earlier" }];
+  prior.caption = "📷 источник";
+  prior.caption_entities = [{ type: "text_link", offset: 3, length: 8, url: "https://example.org" }];
+  prior.forward_origin = { type: "channel", chat: { id: -88, username: "news" }, message_id: 123 };
+  item.message.reply_to_message = prior;
   await f.bridge.consume(item);
   const id = f.bridge.active()[0].id;
   const run = f.store.get(id);
@@ -381,9 +389,26 @@ test("file roundtrip through real Gate HTTP, stdio MCP, restart and multipart Te
   const projection = { thread: {}, runs: [{ id: "r", status: "completed", userMessageId: "m" }],
     runtimeRequests: [], turnItems: [] };
   const dispatch = f.sessions.step(run, projection);
-  const incoming = JSON.parse(dispatch.text.split("\n")[1]).data.attachments[0];
+  const { attachments, replyTo } = JSON.parse(dispatch.text.split("\n")[1]).data;
+  const incoming = attachments[0];
+  assert.equal(replyTo.text, "📷 [источник](https://example.org)");
+  assert.equal(replyTo.forwardedFrom.url, "https://t.me/news/123");
+  assert.equal(replyTo.attachments[0].kind, "photo");
+  assert.ok(replyTo.attachments[0].id);
+  assert.notEqual(replyTo.attachments[0].id, incoming.id);
   assert.equal(incoming.filename, "Вход.pdf");
   f.sessions.accepted(id, dispatch);
+  f.sessions.agent("t", "suspend_inbound", {reason:"private"});
+  const blocked = update(4);
+  blocked.message.voice = { file_id:"blocked", duration:1 };
+  const receive = t.mock.method(f.bridge.api,"receive",async () => assert.fail("blocked voice downloaded"));
+  await f.bridge.consume(blocked);
+  assert.equal(receive.mock.callCount(),0);
+  receive.mock.restore();
+  assert.match(sent.pop(),/приостановлен/);
+  await assert.rejects(f.bridge.api.receive(active, "suspended", item.message.document),
+    {status:409,code:"inbound_suspended"});
+  f.sessions.agent("t", "resume_inbound", {});
   const proc = spawn(process.execPath, ["--input-type=module", "-e",
     'import { serveMcp } from "../../../gate/src/mcp.ts"; await serveMcp(process.argv[1]);', socket],
     { cwd: import.meta.dirname, env: { ...process.env, T3CODE_THREAD_ID: "t" } });
@@ -554,7 +579,8 @@ test("incoming Rich Message and reply preserve text, attachment context and rout
   follow.message.quote = { text: "AB" };
   await b.consume(follow);
   assert.deepEqual(requests.at(-1)[3].data.replyTo,
-    { messageId: 1, authorId: 42, text: data.text, quote: "AB", artifactId: "ref" });
+    { messageId: 1, authorId: 42, authorName:"A", text: data.text, quote: "AB", artifactId: "ref",
+      attachments:[{id:"ref",caption:"recording",kind:"voice",messageId:1}] });
   follow.update_id++;
   post.message.from.id = 555;
   await b.consume(follow);
@@ -617,4 +643,128 @@ test("album compatibility and permanent rejection fallback preserve all items", 
   };
   await b.page(b.active()[0]);
   assert.deepEqual(sent, ["sendMediaGroup","sendMediaGroup","sendPhoto","sendAudio","sendMediaGroup","sendPhoto","sendVideo"]);
+});
+
+test("forwards are data, with original source and UTF-16 links in captions and quotes",async t=>{
+  const {api,open,requests}=fixture(t);
+  const b=open();
+  t.after(()=>b.db.close());
+  const channel={type:"channel",date:100,chat:{id:-11,title:"News",username:"news"},message_id:86};
+  const command=update(1,"/cancel");
+  command.message.forward_origin=channel;
+  await b.consume(command);
+  assert.equal(requests[0][1],"/messages");
+  assert.equal(requests[0][3].data.text,"/cancel");
+  assert.equal(requests[0][3].data.forwardedFrom.url,"https://t.me/news/86");
+  const link={type:"text_link",offset:3,length:4,url:"https://example.org/article"};
+  const input=update(2);
+  Object.assign(input.message,{caption:"📖 сюда",caption_entities:[link],
+    photo:[{file_id:"private"}],forward_origin:{type:"hidden_user",sender_user_name:"Reader"}});
+  api.receive=async()=>({id:"a"});
+  await b.consume(input);
+  const data=requests[1][3].data;
+  assert.equal(data.text,"📖 [сюда](https://example.org/article)");
+  assert.equal(data.forwardedFrom.name,"Reader");
+  const reply=update(3,"📖 сюда");
+  reply.message.entities=[link];
+  reply.message.reply_to_message=input.message;
+  reply.message.quote={text:"📖 сюда",entities:[link]};
+  api.receive=async()=>assert.fail("existing artifact should be reused");
+  await b.consume(reply);
+  const result=requests[2][3].data;
+  assert.equal(result.text,data.text);
+  assert.equal(result.replyTo.text,data.text);
+  assert.equal(result.replyTo.quote,data.text);
+  assert.equal(result.replyTo.forwardedFrom.name,"Reader");
+  assert.equal(result.replyTo.attachments[0].id,"a");
+});
+
+test("external replies use only supplied content, without resolving local IDs",async t=>{
+  const {api,open,requests}=fixture(t);
+  const b=open();
+  t.after(()=>b.db.close());
+  const m=update(1);
+  m.message.document={file_id:"local-file"};
+  api.receive=async(s,k,f)=>({id:f.file_id==="local-file"?"local":"foreign"});
+  await b.consume(m);
+  const e=update(2,"what?");
+  e.message.external_reply={message_id:1,origin:{type:"chat",sender_chat:{id:-44,title:"Source"}},
+    chat:{id:-44},document:{file_id:"private-handle"}};
+  e.message.quote={text:"quote"};
+  await b.consume(e);
+  const reply=requests.at(-1)[3].data.replyTo;
+  assert.equal(reply.external,true);
+  assert.equal(reply.origin.title,"Source");
+  assert.equal(reply.originalMessageId,1);
+  assert.equal(reply.messageId,undefined);
+  assert.equal(reply.artifactId,undefined);
+  assert.equal(reply.attachments[0].id,"foreign");
+  assert.ok(!JSON.stringify(reply).includes("private-handle"));
+  const follow=update(3,"local?");
+  follow.message.reply_to_message=m.message;
+  await b.consume(follow);
+  assert.equal(requests.at(-1)[3].data.replyTo.artifactId,"local");
+});
+
+test("long original text survives, a missing quoted file does not discard the question",async t=>{
+  const {api,open,requests}=fixture(t);
+  const b=open();
+  t.after(()=>b.db.close());
+  const m=update(10,"question");
+  const prior=update(7,"я".repeat(4000)).message;
+  prior.document={file_id:"gone"};
+  m.message.reply_to_message=prior;
+  api.receive=async()=>{throw new ApiError("Telegram",404);};
+  await b.consume(m);
+  const data=requests.at(-1)[3].data;
+  assert.equal(data.replyTo.text,prior.text);
+  assert.equal(data.replyTo.attachments[0].unavailable,true);
+  assert.equal(data.text,"question");
+  m.update_id++;
+  prior.message_thread_id++;
+  await b.consume(m);
+  assert.equal(requests.at(-1)[3].data.replyTo,undefined);
+});
+
+test("reply to a bot album resolves the whole outbound set by Gate IDs",async t=>{
+  const {api,open,requests}=fixture(t);
+  const b=open();
+  t.after(()=>b.db.close());
+  await b.consume(update(1,"question"));
+  const parts=[41,42].map(message_id=>({message_id,from:bot,media_group_id:"out"}));
+  api.telegram=async()=>parts;
+  api.download=async(s,f,use)=>use(new Blob(["data"]));
+  await b.delivery.deliver(b.active()[0],{type:"artifact.album",seq:1,data:{files:["a","b"].map(id=>({
+    id,filename:id+".png",presentation:"image",caption:id,
+  }))}},()=>false);
+  const m=update(2,"compare");
+  m.message.reply_to_message={...update(42).message,...parts[1],photo:[{file_id:"remote"}]};
+  await b.consume(m);
+  assert.deepEqual(requests.at(-1)[3].data.replyTo.attachments.map(x=>x.id),["a","b"]);
+});
+
+test("the album limit is per session and lookups require the original sender", t => {
+  const b = new Bridge(":memory:", routes, {}, bot);
+  t.after(() => b.db.close());
+  const first = { id: "a" }, second = { id: "b" };
+  const parts = [{ messageId: 42, file_id: "same" }];
+  cacheAlbum(b.db, second, 7, "0", parts);
+  for (let i = 0; i <= 200; i++) cacheAlbum(b.db, first, 7, String(i), parts);
+  const lookup = (s, album, authorId = 7) => cachedAlbum(b.db, s,
+    { mediaGroupId: album, messageId: 42, authorId });
+  assert.equal(lookup(first, "0"), undefined);
+  assert.deepEqual(lookup(first, "1"), parts);
+  assert.deepEqual(lookup(second, "0"), parts);
+  assert.equal(lookup(second, "0", 8), undefined);
+});
+
+test("large quoted content is shortened before the question or attachment references", () => {
+  const text = "question ".repeat(450);
+  const data = { text, replyTo: { text: "📷".repeat(28000), attachments: [{ id: "saved" }] } };
+  fitContext(data);
+  assert.equal(data.truncated, true);
+  assert.equal(data.text, text);
+  assert.ok(data.replyTo.text.isWellFormed());
+  assert.equal(data.replyTo.attachments[0].id, "saved");
+  assert.ok(JSON.stringify(data).length <= 57000);
 });
