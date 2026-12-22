@@ -1,3 +1,4 @@
+import { miniApp } from "./mini-app.mjs";
 import { permanent } from "./errors.mjs";
 import { mediaPlan, album, methods } from "./media.mjs";
 import { plan, settings, textPlan } from "./messages.mjs";
@@ -12,7 +13,8 @@ function target({ chat, topic, silent }, replyTo) {
 }
 
 export class Delivery {
-  constructor(db, api, messages) {
+  constructor(db, api, messages, bot) {
+    this.miniApp = miniApp(messages?.miniAppBase, bot, api);
     this.db = db;
     this.api = api;
     this.options = settings(messages?.longText);
@@ -24,16 +26,30 @@ export class Delivery {
     return this.api.telegram("sendMessage", { ...target(s, replyTo), text, link_preview_options: { is_disabled: true } });
   }
 
+  async sendWithButtons(method, params, text, file) {
+    const reply_markup = await this.miniApp?.(text);
+    if (reply_markup) {
+      try {
+        return await this.api.telegram(method, { ...params, reply_markup }, file);
+      } catch (error) {
+        // A rejected keyboard must not cost the original link. Never retry
+        // an ambiguous network failure here.
+        if (error.service !== "Telegram" || error.status !== 400) throw error;
+      }
+    }
+    return this.api.telegram(method, params, file);
+  }
+
   async dispatch(s, part) {
     const params = target(s, part.replyTo);
     if (part.markdown !== undefined)
-      return this.api.telegram("sendRichMessage", { ...params, rich_message: { markdown: part.markdown } });
-    if (part.text !== undefined) return this.api.telegram("sendMessage", { ...params, text: part.text, link_preview_options: { is_disabled: true } });
+      return this.sendWithButtons("sendRichMessage", { ...params, rich_message: { markdown: part.markdown } }, part.markdown);
+    if (part.text !== undefined) return this.sendWithButtons("sendMessage", { ...params, text: part.text, link_preview_options: { is_disabled: true } }, part.text);
     if (part.album) return album(this.api, s, params, part.album);
     if (part.caption) params.caption = part.caption;
     if (part.content !== undefined) {
       const blob = new Blob([part.content], { type: "text/plain;charset=utf-8" });
-      return this.api.telegram("sendDocument", params, { filename: part.filename, blob });
+      return this.sendWithButtons("sendDocument", params, part.content, { filename: part.filename, blob });
     }
     // Older persisted deliveries used a photo flag.
     const kind = part.kind ?? (part.photo ? "photo" : "document");

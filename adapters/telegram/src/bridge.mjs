@@ -22,7 +22,7 @@ export class Bridge {
     this.bot = bot;
     this.db = openStore(file, bot);
     try {
-      this.delivery = new Delivery(this.db, api, messages);
+      this.delivery = new Delivery(this.db, api, messages, bot);
     } catch (error) {
       this.db.close();
       throw error;
