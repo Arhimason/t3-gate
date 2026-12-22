@@ -1,6 +1,6 @@
 import { sendHtml } from "./html.ts";
 import { getFile, sendAlbum, sendFile } from "./artifacts.ts";
-import { publicInput, rawMessage } from "./outgoing.ts";
+import { ownerInput, publicInput, rawMessage } from "./outgoing.ts";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import { agentRequest } from "./agent.ts";
@@ -53,6 +53,10 @@ export async function serveMcp(path: string, adapter?: Adapter) {
       send_message: adapter.tools.send_message ?? { ...send_message, input: publicInput(false, true, true) },
       get_file,
     } : definitions),
+    notify_owner: {
+      description: "Send text and/or workspace attachments privately to the owner outside T3. Normal by default, urgent only if delay matters. Returns a queue receipt. Use request_attention separately to flag the thread for review.",
+      input: ownerInput(true),
+    },
     ...controls,
   };
   // Compatibility for old prompts and cached clients. Never list aliases.
@@ -120,6 +124,7 @@ export async function serveMcp(path: string, adapter?: Adapter) {
           const files = scope ? scope.files && scope : await call({ action: "file_tools" })
             .then(raw => JSON.parse(raw)).catch(() => null);
           const tools = Object.keys(handlers).filter(name => {
+            if (name === "notify_owner") return !!scope?.owner;
             if (scope?.attentionOnly) return Object.hasOwn(attentionTools, name);
             if (Object.hasOwn(controls, name)) return !!scope;
             if (name === "send_message") return scope?.send !== false;
@@ -128,7 +133,7 @@ export async function serveMcp(path: string, adapter?: Adapter) {
             const tool = handlers[name]!;
             const input = name === "send_message" && !adapter?.tools.send_message
               ? publicInput(!adapter, !!files?.send, !!files?.html)
-              : tool.input;
+              : name === "notify_owner" ? ownerInput(!!scope.html) : tool.input;
             return { name, description: tool.description, inputSchema: z.toJSONSchema(input, { target: "draft-7" }) };
           });
           send({ result: { tools } });

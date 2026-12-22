@@ -116,7 +116,12 @@ const grantSchema = z.strictObject({
     })
     .prefault({}),
 });
+const ownerRoute = z.strictObject({ grant: name, destination: name });
 const configSchema = z.strictObject({
+  ownerNotifications: z.strictObject({
+    normal: ownerRoute, urgent: ownerRoute,
+    maxFileSizeMB: count.max(50).default(50),
+  }).optional(),
   listen: z
     .strictObject({
       host: text.default("127.0.0.1"),
@@ -226,6 +231,10 @@ export function loadConfig(file: string) {
       throw Error("Grant keys must be unique");
     keys.set({ id, ...g }, digest);
   }
+  if (data.ownerNotifications) {
+    for (const route of [data.ownerNotifications.normal, data.ownerNotifications.urgent])
+      if (!grants[route.grant]?.enabled) throw Error("Unknown or disabled owner notification grant");
+  }
   function authorize(header: string | undefined, profile?: string): Grant {
     const raw = /^Bearer ([!-~]{32,512})$/i.exec(header ?? "")?.[1];
     if (!raw) throw new Problem(401, "unauthorized");
@@ -263,6 +272,7 @@ export function loadConfig(file: string) {
   return {
     listen,
     t3,
+    ownerNotifications: data.ownerNotifications,
     adminSocket: data.adminSocket ? path(data.adminSocket) : undefined,
     database: path(data.database),
     profiles,

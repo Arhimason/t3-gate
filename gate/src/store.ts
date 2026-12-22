@@ -133,6 +133,15 @@ export class Store {
         size INTEGER NOT NULL, digest TEXT NOT NULL, created INTEGER NOT NULL, retention INTEGER NOT NULL,
         UNIQUE(session,requestKey)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS owner_notifications (
+        id TEXT PRIMARY KEY, grantId TEXT NOT NULL, destination TEXT NOT NULL,
+        priority TEXT NOT NULL, created INTEGER NOT NULL, payload TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS owner_queue ON owner_notifications(grantId, priority DESC, created);
+      CREATE TABLE IF NOT EXISTS owner_files (
+        id TEXT PRIMARY KEY, notification TEXT NOT NULL REFERENCES owner_notifications(id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS owner_file_lookup ON owner_files(notification);
       CREATE TABLE IF NOT EXISTS session_mcp (
         id TEXT PRIMARY KEY REFERENCES sessions(id), server TEXT NOT NULL, contract INTEGER NOT NULL
       ) STRICT;

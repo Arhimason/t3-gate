@@ -26,6 +26,14 @@ function valid(m: { text?: string; attachments?: unknown[]; format?: string; sum
 export const message = z.strictObject({ ...fields, replyTo: sendFile.shape.replyTo }).refine(valid);
 export type Message = z.infer<typeof message>;
 
+const priority = z.enum(["normal", "urgent"]).optional()
+  .describe("Default normal. Use urgent only when delay would matter.");
+export function ownerInput(html: boolean) {
+  return z.strictObject({ ...fields, priority,
+    attachments: allowed(html),
+  }).refine(valid);
+}
+
 // Only the generic Gate client also accepts a standalone application JSON value.
 export const rawMessage = z.strictObject({ data: z.unknown().nonoptional() });
 export function publicInput(generic: boolean, files: boolean, html: boolean) {

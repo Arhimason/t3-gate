@@ -1,8 +1,9 @@
+import { OwnerQueue } from "./owner.ts";
 import { htmlAvailable, sendHtml } from "./html.ts";
 import { ThreadBindings, eventText, type Metadata } from "./bindings.ts";
 import { inbound, initInbound, rejection, resumedDuring, type Rejection } from "./inbound.ts";
 import { attentionTools, controls, type Control } from "./controls.ts";
-import { message, prepareFiles, publishedFiles, type Message } from "./outgoing.ts";
+import { message, ownerInput, prepareFiles, publishedFiles, type Message } from "./outgoing.ts";
 import { Artifacts, fileInfo, getFile, sendAlbum, sendFile, workspaceFile } from "./artifacts.ts";
 import { linkedRuns } from "./session-runs.ts";
 import { Support } from "./support.ts";
@@ -53,6 +54,7 @@ export class Sessions {
   readonly bindings: ThreadBindings;
   readonly support: Support;
   readonly artifacts: Artifacts;
+  readonly owner: OwnerQueue;
   // Renewed by invitation clients on each poll. Deliberately lost on restart.
   private readonly contexts = new Map<string, {
     value: object; until: number; timer: NodeJS.Timeout;
@@ -65,11 +67,11 @@ export class Sessions {
   private readonly store: Store;
   private readonly config: Config;
   private readonly audit: Audit;
-  private readonly t3: Partial<Pick<T3, "attention">>;
+  private readonly t3: Partial<Pick<T3, "attention" | "threadTitle">>;
   private readonly stop = new AbortController();
   private readonly attentionBusy = new Set<string>();
   private readonly db;
-  constructor(store: Store, config: Config, audit: Audit, t3: Partial<Pick<T3, "attention">> = {}) {
+  constructor(store: Store, config: Config, audit: Audit, t3: Partial<Pick<T3, "attention" | "threadTitle">> = {}) {
     this.store = store;
     this.config = config;
     this.audit = audit;
@@ -91,6 +93,7 @@ export class Sessions {
       }
     }
     this.artifacts = new Artifacts(this.db);
+    this.owner = new OwnerQueue(this.db, config, audit, this.artifacts);
     this.support = new Support(this.db, config);
     store.invitations.onRevoke = id => this.support.revoked(id);
   }
@@ -461,7 +464,7 @@ export class Sessions {
     if (this.db.prepare("SELECT 1 FROM spawn_mcp WHERE id=?").get(id)) {
       this.config.checkSpawn(row.grantId, row.profile);
       if (!this.config.profiles[row.profile]?.attentionMcp) throw new Problem(403, "attention_disabled");
-      return { attentionOnly: true };
+      return { attentionOnly: true, owner: !!this.config.ownerNotifications, html: htmlAvailable };
     }
     this.checkVersion(id, 1);
     const opts = this.options(id);
@@ -473,7 +476,20 @@ export class Sessions {
       return { attentionOnly: true };
     }
     this.checkDelivery(id);
-    return { attentionOnly: false, html: htmlAvailable, files: !!opts.artifacts?.enabled, send: opts.notify };
+    return { attentionOnly: false, owner: !!this.config.ownerNotifications && !row.grantId.startsWith("invite:"), html: htmlAvailable, files: !!opts.artifacts?.enabled, send: opts.notify };
+  }
+  private async notifyOwner(thread: string, id: string, binding: unknown, data: unknown) {
+    const authorize = () => {
+      if (this.fromThread(thread, binding) !== id || !this.controlScope(id, binding).owner)
+        throw new Problem(403, "owner_notifications_disabled");
+    };
+    authorize();
+    const row = this.store.get(id);
+    const signal = AbortSignal.any([this.stop.signal, AbortSignal.timeout(3000)]);
+    const title = await this.t3.threadTitle?.({ ...row, threadId: thread }, signal).catch(() => undefined);
+    return this.owner.enqueue(data, {
+      profile: row.profile, environmentId: row.environmentId, threadId: thread, title,
+    }, row.root, this.stop.signal, authorize);
   }
   private async attention(thread: string, id: string, bindingId: unknown, action: Control, reason?: string) {
     if (!this.t3.attention) throw new Problem(503, "attention_unavailable");
@@ -647,6 +663,9 @@ export class Sessions {
       if (input.data.attachments) return this.publish(thread, input.data, bindingId);
       action = "message";
       data = input.data;
+    }
+    if (action === "notify_owner") {
+      return this.notifyOwner(thread,id,bindingId,data);
     }
     if (action === "control_tools") return this.controlScope(id, bindingId);
     if (typeof action === "string" && Object.hasOwn(controls, action))

@@ -43,7 +43,7 @@ export class Gate {
   private readonly settlements: Settlements;
   readonly audit: Audit;
   private readonly t3: Pick<T3, "prepare" | "health" | "follow"> &
-    Partial<Pick<T3, "interact" | "bindingTarget" | "bindingThreads" | "restoreBinding" | "attention">>;
+    Partial<Pick<T3, "interact" | "bindingTarget" | "bindingThreads" | "restoreBinding" | "attention" | "threadTitle">>;
   private readonly stop = new AbortController();
   private readonly workers = new Set<Promise<void>>();
   private readonly updates = new EventEmitter().setMaxListeners(0);
@@ -215,6 +215,8 @@ export class Gate {
       prepared.prompt += "\n\nIf there is unresolved work or a decision requiring the owner's attention, " +
         "use the gate MCP tool request_attention with a short reason before ending the turn. " +
         "Leave routine successful runs unmarked. Find the tool via tool discovery if needed.";
+    if (this.config.ownerNotifications && (p.attentionMcp || p.session?.mcp === true) && !grant.device)
+      prepared.prompt += "\nUse notify_owner for a private alert outside T3 when warranted. Use urgent only when delay matters. An attention tag alone is enough for routine review.";
     let delivery;
     try {
       delivery = await this.t3.prepare(

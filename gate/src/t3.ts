@@ -283,6 +283,16 @@ export class T3 {
       session.signal, session.token)) === null;
   }
 
+  async threadTitle(row: Run, signal: AbortSignal) {
+    const session = await this.connect(row.environmentId, signal);
+    const read = Effect.gen(function* () {
+      const t3 = yield* client;
+      const { thread } = yield* t3[rpc.getThreadProjection]({ threadId: ThreadId.make(row.threadId), fields: [] });
+      return thread.projectId === row.projectId && !thread.deletedAt ? thread.title : undefined;
+    });
+    return Effect.runPromise(read.pipe(Effect.provide(await this.transport(session)), Effect.scoped), { signal });
+  }
+
   async attention(row: Run, requested: boolean | undefined, signal: AbortSignal, authorize: () => void) {
     const session = await this.connect(row.environmentId, signal);
     const threadId = ThreadId.make(row.threadId);

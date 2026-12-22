@@ -1294,3 +1294,62 @@ test("send_message commits text and mixed attachments in order, once, after ever
   assert.deepEqual(events[1]!.data.files.map((f: {filename:string}) => f.filename), ["a.txt","b.png","a.txt"]);
   await assert.rejects(send({text:"one more"}), /notification_limit/);
 });
+
+test("owner queue is private, prioritizes urgent, and survives session end and restart", async t => {
+  const { api, opts, threadId, root, store, settings, id, key } = await artifactFixture(t);
+  opts.mcp = true;
+  const send = async (data: object) => api.agent(threadId, "notify_owner", data);
+  await assert.rejects(send({ text: "private" }), /owner_notifications_disabled/);
+  settings.ownerNotifications = { maxFileSizeMB: 1,
+    normal: { grant: "other", destination: "silent" }, urgent: { grant: "other", destination: "loud" } };
+  for (const args of [{}, { text: "x", priority: "high" }, { text: "x", replyTo: 2 }, {text:"x", chat:123}])
+    await assert.rejects(send(args), /invalid_notification/);
+  api.agent(threadId, "suspend_inbound", {});
+  const seq = api.snapshot(id).lastSeq;
+  const path = join(root, "report.pdf");
+  writeFileSync(path, "original");
+  await send({ text: "private", attachments: [{ path: "report.pdf" }] });
+  writeFileSync(path, "modified");
+  await send({ text: "emergency", priority: "urgent" });
+  assert.equal(api.snapshot(id).lastSeq, seq);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM artifacts").get()!.n, 0);
+  assert.throws(() => api.owner.next(settings.authorize("Bearer " + key).id), /forbidden/);
+  store.db.prepare("UPDATE sessions SET state='finished' WHERE id=?").run(id);
+  await assert.rejects(send({text:"late"}), /owner_notifications_disabled/);
+  api.close();
+  const next = new Sessions(store, settings, new Audit(settings.database));
+  t.after(() => next.close());
+  const urgent = next.owner.next("other");
+  assert.equal(urgent.destination, "loud");
+  assert.equal(urgent.source.threadId, threadId);
+  next.owner.complete("other", urgent.id, "sent");
+  next.owner.complete("other", urgent.id, "sent");
+  const normal = next.owner.next("other");
+  assert.equal(normal.destination, "silent");
+  const fid = normal.files[0].id;
+  assert.throws(() => next.owner.file("other", urgent.id, fid), /artifact_not_found/);
+  const copy = next.owner.file("other", normal.id, fid);
+  assert.equal((await import("node:fs")).readFileSync(copy.path, "utf8"), "original");
+  next.owner.complete("other", normal.id, "failed");
+  assert.equal(next.owner.next("other"), null);
+  next.artifacts.sweep();
+  assert.ok(!existsSync(copy.path));
+});
+
+test("Forge spawn can privately notify without a public session", async t => {
+  const { root, settings, grant } = fixture(t);
+  const profile = settings.profiles.repair!;
+  profile.attentionMcp = true;
+  settings.ownerNotifications = { maxFileSizeMB: 1,
+    normal: { grant: "other", destination: "n" }, urgent: { grant: "other", destination: "u" } };
+  const store = new Store(settings.database);
+  const run = store.reserve({grant,profile:"repair",key:"one",fingerprint:"one"},
+    profile,null,"env",root,prepared().cmd).run;
+  const api = new Sessions(store,settings,new Audit(settings.database));
+  t.after(() => { api.close(); store.close(); });
+  assert.deepEqual(api.agent(run.threadId,"control_tools",{}),
+    {attentionOnly:true,owner:true,html:(await import("../src/html.ts")).htmlAvailable});
+  await api.agent(run.threadId,"notify_owner",{text:"Review requested"});
+  assert.equal(api.owner.next("other").text,"Review requested");
+  assert.equal(store.db.prepare("SELECT count(*) n FROM sessions").get()!.n,0);
+});

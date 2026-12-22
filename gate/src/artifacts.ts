@@ -81,6 +81,7 @@ export class Artifacts {
     if (!this.dir || !this.db.isOpen || !existsSync(this.dir)) return;
     try {
       const keep = new Set(this.pending);
+      for (const row of this.db.prepare("SELECT id FROM owner_files").iterate()) keep.add(String(row.id));
       const remove = this.db.prepare("DELETE FROM artifacts WHERE id=?");
       for (const row of this.db.prepare(select).all() as Stored[]) {
         if (expired(row)) remove.run(row.id);
@@ -152,6 +153,12 @@ export class Artifacts {
       VALUES (?,?,?,?,?,?,?,?,?,?)`).run(file.id, session, key === null ? "out" : "in",
         key, file.filename, file.mimeType, file.size, file.digest, Date.now(), hours * 3600_000);
     return { id: file.id, reused: false };
+  }
+
+  ownerPath(notification: string, id: string) {
+    if (!this.db.prepare("SELECT 1 FROM owner_files WHERE notification=? AND id=?").get(notification, id)
+        || !existsSync(join(this.dir, id))) throw new Problem(404, "artifact_not_found");
+    return join(this.dir, id);
   }
 
   find(session: string, id: string) {

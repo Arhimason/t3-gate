@@ -79,6 +79,24 @@ export function server(config: Config, gate: Gate) {
         return send(res, 200, api.bindings.list(grant, { profile, server, account })
           .map(({ id, route, since }) => ({ id, route, since, token: api.token(id) })));
       }
+      if (pathname.startsWith("/v1/sessions/owner/")) {
+        const grant = config.authorize(req.headers.authorization);
+        const path = pathname.slice("/v1/sessions/owner/".length);
+        if (req.method === "GET" && path === "next") return send(res, 200, api.owner.next(grant.id));
+        const item = /^([a-f0-9-]{36})\/(sent|failed|[a-f0-9-]{36})$/.exec(path);
+        if (!item) throw new Problem(404, "not_found");
+        const [, id, part] = item;
+        if (req.method === "POST" && (part === "sent" || part === "failed"))
+          return send(res, 200, api.owner.complete(grant.id, id!, part));
+        if (req.method !== "GET") throw new Problem(404, "not_found");
+        const file = api.owner.file(grant.id, id!, part!);
+        res.writeHead(200, {
+          "content-type": file.mimeType, "content-length": file.size,
+          "cache-control": "no-store", "x-content-type-options": "nosniff",
+          "content-disposition": "attachment",
+        });
+        return pipeline(createReadStream(file.path), res);
+      }
       const credentials = peerCredentials(req);
       const key = () => {
         const k = req.headers["idempotency-key"];
