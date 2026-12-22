@@ -460,11 +460,11 @@ test("per-session MCP profile selects a dedicated prompt and preserves boolean m
     writeFileSync(path, JSON.stringify({ ...config, profiles: { repair: { ...profile, session: { mcp, notify } } } }));
     return loadConfig(path).profiles.repair!.session!.mcp;
   };
-  assert.match(instructions("db", true, load(true)), /gate MCP tool message/);
+  assert.match(instructions("db", true, load(true)), /gate MCP tool send_message/);
   assert.match(instructions("db", true, load(false)), /--socket/);
   const msg = instructions("db", true, load({ server: "inset", instructions: "Use ask." }));
   assert.match(msg, /inset MCP server.*Use ask/);
-  assert.doesNotMatch(msg, /gate MCP tool message|--socket/);
+  assert.doesNotMatch(msg, /gate MCP tool send_message|--socket/);
   assert.throws(() => load({ server: "inset", contract: 2, instructions: "Use ask." }));
   const v2 = { server: "inset", contract: 2, clientContext: true, instructions: "Use ask." };
   assert.deepEqual(load(v2), v2);
@@ -917,4 +917,89 @@ test("attached session steers manual work, respects queue, persists and detaches
   store.db.prepare("DELETE FROM thread_bindings WHERE id=?").run(next.id);
   assert.throws(() => new Sessions(store, settings, new Audit(settings.database)), /adapter migration/);
   api.close();
+});
+
+test("HTML publishes a bounded offline PNG with caption and reply, never the source", async t => {
+  const { htmlAvailable } = await import("../src/html.ts");
+  if (!htmlAvailable) return t.skip("Install Chromium or set GATE_CHROMIUM");
+  const { root, api, call, opts, threadId, store } = await artifactFixture(t);
+  const send = (data: object) => api.agentFile(threadId,"send_html",data);
+  const path = "chart.html";
+  await assert.rejects(send({path}), /artifacts_disabled/);
+  opts.artifacts = { enabled:true, retentionHours:1, maxFileSizeMB:1 };
+  await assert.rejects(send({path,width:9000}), /invalid_html/);
+  await assert.rejects(send({path:"../outside.html"}), /invalid_file_path/);
+  await assert.rejects(send({path:join(root,path)}), /invalid_html/);
+  let hits = 0;
+  const web = createServer((_req,res)=>{hits++;res.end("unexpected");}).listen(0,"127.0.0.1");
+  await once(web,"listening");
+  t.after(()=>{web.close();});
+  const addr = web.address();
+  assert.ok(addr && typeof addr!=="string");
+  writeFileSync(join(root,path),`<!doctype html><style>body{margin:0;background:#dd2255}</style>
+    <img src="http://127.0.0.1:${addr.port}/private">
+    <script>document.body.style.height='935px'</script>`);
+  await send({path,width:640,height:300,caption:"График",replyTo:12});
+  const page = await (await call("/events?after=1")).json();
+  assert.equal(page.events.length,1);
+  const {type,data} = page.events[0];
+  assert.equal(type,"artifact");
+  assert.deepEqual([data.filename,data.mimeType,data.presentation,data.caption,data.replyTo],
+    ["chart.png","image/png","image","График",12]);
+  const png = Buffer.from(await (await call("/artifacts/"+data.id)).arrayBuffer());
+  assert.equal(png.subarray(1,4).toString(),"PNG");
+  assert.deepEqual([png.readUInt32BE(16),png.readUInt32BE(20)],[640,935]);
+  assert.equal(hits,0);
+  writeFileSync(join(root,path),'<div style="height:9000px"></div>');
+  await assert.rejects(send({path}),/html_page_too_large/);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM artifacts").get()!.n,1);
+});
+
+test("GIF waits for asynchronous drawing without lengthening the loop", async t => {
+  const { htmlAvailable, renderHtml } = await import("../src/html.ts");
+  if (!htmlAvailable || !existsSync(process.env.GATE_FFMPEG || "/usr/bin/ffmpeg")) return t.skip();
+  const { execFileSync } = await import("node:child_process");
+  const root = mkdtempSync(join(tmpdir(),"gate-gif-"));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const path = "loop.html";
+  const render = () => renderHtml(root,{path,width:320,height:200,format:"gif"},new AbortController().signal);
+  writeFileSync(join(root,path),"<body></body>");
+  await assert.rejects(render(),/invalid_loop_duration/);
+  writeFileSync(join(root,path),`<meta name="gate-loop-ms" content="400"><body><script>
+    window.renderFrame = async ms => {
+      await new Promise(resolve=>setTimeout(resolve,150));
+      document.body.style.background = ["red","blue","green","black"][ms/100];
+    };
+  </script>`);
+  const input = await render();
+  assert.equal(input.subarray(0,6).toString(),"GIF89a");
+  const hashes = execFileSync(process.env.GATE_FFMPEG || "/usr/bin/ffmpeg",
+    ["-v","error","-i","pipe:0","-f","framemd5","pipe:1"],{input,encoding:"utf8"});
+  assert.match(hashes,/#tb 0: 1\/10/);
+  const frames = hashes.trim().split("\n").filter(line=>line.startsWith("0,"));
+  assert.equal(frames.length,4);
+  assert.equal(new Set(frames.map(line=>line.split(",").at(-1))).size,4);
+});
+
+test("send_message commits text and mixed attachments in order, once, after every copy succeeds", async t => {
+  const { api, opts, threadId, root, store, id } = await artifactFixture(t);
+  opts.artifacts = { enabled: true, maxFileSizeMB: 1, retentionHours: 1 };
+  opts.maxNotifications = 1;
+  const send = async (data: object) => api.agent(threadId, "send_message", data);
+  for (const args of [{}, {text:" "}, {attachments:[]}, {text:"a",priority:"urgent"},
+    {attachments:[{path:"a.txt",width:500}]}, {attachments:[{path:"a.txt",render:"png"}]}])
+    await assert.rejects(send(args), /invalid_message/);
+  writeFileSync(join(root, "a.txt"), "text");
+  const args = {text:"Title",replyTo:17,attachments:[{path:"a.txt"},{path:"b.png"},{path:"a.txt"}]};
+  await assert.rejects(send(args), /invalid_file_path/);
+  assert.equal(api.snapshot(id).lastSeq, 1);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM artifacts").get()!.n, 0);
+  writeFileSync(join(root, "b.png"), "photo");
+  await send(args);
+  const {events} = await api.page(id, 1, 0, new AbortController().signal);
+  assert.deepEqual(events.map(e => e.type), ["message","artifact.album"]);
+  assert.deepEqual(events[0]!.data, {text:"Title", replyTo:17});
+  assert.equal(events[1]!.data.replyTo, undefined);
+  assert.deepEqual(events[1]!.data.files.map((f: {filename:string}) => f.filename), ["a.txt","b.png","a.txt"]);
+  await assert.rejects(send({text:"one more"}), /notification_limit/);
 });

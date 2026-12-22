@@ -1,5 +1,6 @@
 import { ThreadBindings, eventText, type Metadata } from "./bindings.ts";
-import { basename } from "node:path";
+import { htmlAvailable, sendHtml } from "./html.ts";
+import { message, prepareFiles, publishedFiles, type Message } from "./outgoing.ts";
 import { Artifacts, fileInfo, getFile, sendAlbum, sendFile, workspaceFile } from "./artifacts.ts";
 import { linkedRuns } from "./session-runs.ts";
 import { Support } from "./support.ts";
@@ -57,6 +58,7 @@ export class Sessions {
   private readonly store: Store;
   private readonly config: Config;
   private readonly audit: Audit;
+  private readonly stop = new AbortController();
   private readonly db;
   constructor(store: Store, config: Config, audit: Audit) {
     this.store = store;
@@ -69,6 +71,7 @@ export class Sessions {
     store.invitations.onRevoke = id => this.support.revoked(id);
   }
   close() {
+    this.stop.abort();
     this.store.invitations.onRevoke = undefined;
     this.artifacts.close();
     this.support.close();
@@ -383,38 +386,50 @@ export class Sessions {
     const id = this.fromThread(thread, binding);
     this.checkVersion(id, 1);
     this.checkDelivery(id);
-    const opts = this.fileOptions(id);
-    if (action === "file_tools") return { send: this.options(id).notify };
+    this.fileOptions(id);
+    if (action === "file_tools") return { send: this.options(id).notify, html: htmlAvailable };
     if (action === "get_file") {
       const input = getFile.safeParse(data);
       if (!input.success) throw new Problem(422, "invalid_artifact");
       return this.artifacts.workingCopy(id, input.data.id);
     }
+    // Accept old agent socket calls from MCP processes started before the upgrade.
+    if (action === "send_html") {
+      const input = sendHtml.safeParse(data);
+      if (!input.success) throw new Problem(422, "invalid_html");
+      const { replyTo, format, ...html } = input.data;
+      return this.publish(thread, { replyTo, attachments: [{ ...html, render: format ?? "png" }] }, binding);
+    }
     const input = (action === "send_album" ? sendAlbum : sendFile).safeParse(data);
     if (!input.success || (action !== "send_album" && action !== "send_file"))
       throw new Problem(422, "invalid_file");
+    const { replyTo, ...body } = input.data;
+    return this.publish(thread, { replyTo, attachments: "files" in body ? body.files : [body] }, binding);
+  }
+  private async publish(thread: string, body: Message, binding?: unknown) {
+    const id = this.fromThread(thread, binding);
+    this.checkVersion(id, 1);
+    const { attachments, ...text } = body;
+    if (!attachments) throw new Problem(422, "missing_attachments");
+    this.checkDelivery(id);
+    const opts = this.fileOptions(id);
     this.checkNotification(this.get(id));
-    const { replyTo } = input.data;
-    const items = "files" in input.data ? input.data.files : [input.data];
-    const root = this.store.get(id).root;
-    const sources = items.map(({ path, filename }) => {
-      if ([".", "..", ""].includes(basename(path))) throw new Problem(422, "invalid_file_path");
-      return { source: workspaceFile(root, path), info: fileInfo(filename ?? basename(path)) };
-    });
-    return this.artifacts.stageMany(sources, opts.maxFileSizeMB * 1_000_000,
+    this.support.checkPublic(id, text);
+    const inputs = prepareFiles(this.store.get(id).root, attachments, this.stop.signal);
+    return this.artifacts.stageMany(inputs, opts.maxFileSizeMB * 1_000_000,
       files => this.change(id, s => {
+        this.fromThread(thread, binding);
         this.checkDelivery(id);
         this.checkNotification(s);
-        const published = files.map((file, index) => {
-          this.artifacts.insert(id, file, opts.retentionHours, null);
-          const { id: fileId, filename, mimeType, size } = file;
-          const { caption, presentation = "auto" } = items[index]!;
-          return { id: fileId, filename, mimeType, size, caption, presentation };
-        });
+        for (const file of files) this.artifacts.insert(id, file, opts.retentionHours, null);
+        const published = publishedFiles(inputs, files);
+        // One quota charge and one transaction, including any preceding text.
         s.notifications++;
-        if (action === "send_album") this.write(s, "artifact.album", { files: published, replyTo });
+        if (body.text) this.write(s, "message", text);
+        const replyTo = body.text ? undefined : body.replyTo;
+        if (files.length > 1) this.write(s, "artifact.album", { files: published, replyTo });
         else this.write(s, "artifact", { ...published[0], replyTo });
-        return { reused: false, value: { seq: s.seq, ...(action === "send_album"
+        return { reused: false, value: { seq: s.seq, ...(files.length > 1
           ? { ids: files.map(file => file.id) } : { id: files[0]!.id }) } };
       }));
   }
@@ -456,6 +471,13 @@ export class Sessions {
       return { id: binding.id };
     }
     const id = this.fromThread(thread, bindingId);
+    if (action === "send_message") {
+      const input = message.safeParse(data);
+      if (!input.success) throw new Problem(422, "invalid_message");
+      if (input.data.attachments) return this.publish(thread, input.data, bindingId);
+      action = "message";
+      data = input.data;
+    }
     if (bindingId !== undefined) {
       this.checkDelivery(id);
       if (action === "binding_info") {

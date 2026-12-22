@@ -518,7 +518,7 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
       { cwd: tmp, env: { ...env, T3CODE_THREAD_ID: thread }, encoding: "utf8", timeout: 15000, input }
     ).trim().split("\n").map(line => JSON.parse(line));
     assert.equal(lines.length, 3);
-    assert.deepEqual(lines[1].result.tools.map((t: any) => t.name), ["message", "finish"]);
+    assert.deepEqual(lines[1].result.tools.map((t: any) => t.name), ["send_message", "finish"]);
     return lines[2];
   };
   const beforeMcp = (await sessionGet()).lastSeq;

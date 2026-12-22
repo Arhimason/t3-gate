@@ -16,6 +16,7 @@
     "start": "node dist/gate.mjs serve"
   },
   "dependencies": {
+    "playwright-core": "1.66.0",
     "ws": "8.23.3",
     "yaml": "2.9.0",
     "zod": "4.6.7"
