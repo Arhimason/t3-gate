@@ -16,8 +16,16 @@ export function client(config) {
   const token = readFileSync(config.botTokenFile, "utf8").trim();
   if (!/^\d+:[\w-]+$/.test(token)) throw Error("Invalid settings");
   const http = gateClient(gate);
+  const destinations = config.notificationDestinations;
+  if (destinations !== undefined && (!destinations || typeof destinations !== "object" ||
+      Array.isArray(destinations) || Object.values(destinations).some(d =>
+        !Number.isSafeInteger(d?.chat) || !d.chat || typeof d.silent !== "boolean")))
+    throw Error("Invalid notificationDestinations");
   return {
     owner: config.ownerId,
+    destinations,
+    nextNotification: http.nextNotification,
+    completeNotification: http.completeNotification,
     groupSpeech: !!recognize && config.transcription.scope === "all",
     setMode,
     groups: async bot => resolveLinks(bot, config.ownerId,

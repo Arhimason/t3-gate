@@ -6,8 +6,8 @@ import { cacheAlbum, ref, remember } from "./store.mjs";
 import { render, replyTarget } from "../../shared/events.mjs";
 export { render, isTerminal } from "../../shared/events.mjs";
 
-function target({ chat, topic }, replyTo) {
-  return { chat_id: chat, ...(topic ? { message_thread_id: topic } : {}),
+function target({ chat, topic, silent }, replyTo) {
+  return { chat_id: chat, ...(silent !== undefined && {disable_notification: silent}), ...(topic ? { message_thread_id: topic } : {}),
     ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}) };
 }
 
@@ -47,7 +47,10 @@ export class Delivery {
     let parts;
     if (saved) parts = JSON.parse(saved.parts);
     else {
-      if (event.type === "artifact") parts = mediaPlan([data]);
+      if (s.notification) {
+        parts = textPlan(data.text, data, this.options, this.rich);
+        if (data.files.length) parts.push(...mediaPlan(data.files));
+      } else if (event.type === "artifact") parts = mediaPlan([data]);
       else if (event.type === "artifact.album") parts = mediaPlan(data.files);
       else {
         const text = render(event);
@@ -67,12 +70,12 @@ export class Delivery {
       try {
         const result = await this.dispatch(s, part);
         const sent = Array.isArray(result) ? result : [result];
-        if (part.album && sent[0]?.media_group_id && sent.length === part.album.length) {
+        if (!s.notification && part.album && sent[0]?.media_group_id && sent.length === part.album.length) {
           cacheAlbum(this.db,s,sent[0].from?.id,sent[0].media_group_id,sent.map((m,i) => ({
             messageId:m.message_id, caption:part.album[i].caption, meta:{kind:part.album[i].kind},
           })));
         }
-        sent.forEach((m, n) => remember(this.db, s, m?.message_id, part.album?.[n]?.id ?? part.id));
+        if (!s.notification) sent.forEach((m, n) => remember(this.db, s, m?.message_id, part.album?.[n]?.id ?? part.id));
       } catch (e) {
         if (!permanent(e)) throw e;
         let replacement;
@@ -88,7 +91,7 @@ export class Delivery {
         }
         if (!replacement) {
           this.db.prepare("INSERT OR REPLACE INTO delivery_errors VALUES (?,?,?,?)").run(s.id, seq, i, e.message);
-          if (!part.notice && !(e.service === "Telegram" && e.status === 403)) replacement = [{ notice: true,
+          if (!s.notification && !part.notice && !(e.service === "Telegram" && e.status === 403)) replacement = [{ notice: true,
             text: e.status === 413 ? "Файл превышает лимит Telegram 50 МБ." : "Не удалось доставить часть ответа." }];
         }
         if (replacement) {

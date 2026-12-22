@@ -1,3 +1,4 @@
+import { deliverNotification } from "./owner.mjs";
 import { help, trigger, verifyGroup, welcome } from "./groups.mjs";
 import { excerpt, fitContext, replyContext, resolveReply } from "./context.mjs";
 import { Typing } from "../../shared/typing.mjs";
@@ -425,6 +426,11 @@ export class Bridge {
         }
       }
     };
+    // Owner delivery is independent of group access, polling and inbound suspension.
+    if (this.api.destinations) void retry(async () => {
+      if (!await deliverNotification(this.api, this.delivery)) await delay(3000);
+      return true;
+    });
     const resume = () => {
       for (const s of this.active()) {
         if (readers.has(s.id)) continue;
