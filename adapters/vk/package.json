@@ -1,0 +1,7 @@
+{
+  "name": "t3-gate-vk",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.18.1" },
+  "scripts": { "test": "node --test", "start": "node main.mjs" }
+}

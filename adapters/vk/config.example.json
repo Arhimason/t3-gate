@@ -1,0 +1,16 @@
+{
+  "groupId": 123456789,
+  "ownerId": 987654321,
+  "botTokenFile": "bot.key",
+  "gate": {
+    "origin": "http://127.0.0.1:9343",
+    "adminSocket": "../gate/state/gate-admin.sock",
+    "grantFile": "grant.key",
+    "profile": "vk"
+  },
+  "transcription": {
+    "enabled": false,
+    "scope": "private",
+    "profileFile": "/absolute/path/to/home-stt.json"
+  }
+}
