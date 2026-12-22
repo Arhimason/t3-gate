@@ -33,6 +33,7 @@ import {
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { hash, Problem, type Config, type Profile, type render } from "./config.ts";
+import { attentionTag } from "./controls.ts";
 import { terminal, type Command, type Observation, type Run } from "./store.ts";
 
 type Prepared = { env: string; root: string; cmd: Command };
@@ -273,6 +274,40 @@ export class T3 {
     ).projects;
   }
 
+  private async missingThread(err: unknown, session: Session, threadId: string) {
+    // The projection RPC wraps storage failures and missing threads in the same error.
+    // Only the authenticated bounded endpoint distinguishes a confirmed deletion.
+    if (!err || typeof err !== "object" || !("_tag" in err) ||
+        err._tag !== "OrchestrationV2GetThreadProjectionError") return false;
+    return (await this.request("/api/orchestration/threads/" + encodeURIComponent(threadId) + "/bounded",
+      session.signal, session.token)) === null;
+  }
+
+  async attention(row: Run, requested: boolean | undefined, signal: AbortSignal, authorize: () => void) {
+    const session = await this.connect(row.environmentId, signal);
+    const threadId = ThreadId.make(row.threadId);
+    const change = Effect.gen(function* () {
+      const t3 = yield* client;
+      const read = () => t3[rpc.getThreadProjection]({ threadId, fields: [] });
+      const { thread } = yield* read();
+      if (thread.id !== threadId || thread.projectId !== row.projectId || thread.deletedAt)
+        throw new Problem(409, "thread_unavailable");
+      authorize();
+      const current = thread.tags?.includes(attentionTag) ?? false;
+      if (requested === undefined || current === requested) return current;
+      yield* t3[rpc.dispatchCommand]({
+        type: "thread.tag.set", commandId: CommandId.make(randomUUID()), threadId,
+        tag: attentionTag, tagged: requested,
+      });
+      const result = yield* read();
+      if ((result.thread.tags?.includes(attentionTag) ?? false) !== requested)
+        throw new Problem(409, "attention_changed");
+      return requested;
+    });
+    return Effect.runPromise(change.pipe(
+      Effect.provide(await this.transport(session)), Effect.scoped, Effect.timeout("15 seconds")), { signal });
+  }
+
   // Changing the tool set detaches the provider, so retry only after work ends.
   async restoreBinding(row: Run, id: string, server: string, previous: number | null, signal: AbortSignal) {
     const session = await this.connect(row.environmentId, signal);
@@ -293,8 +328,13 @@ export class T3 {
       });
       return true;
     });
-    return Effect.runPromise(restore.pipe(
-      Effect.provide(await this.transport(session)), Effect.scoped, Effect.timeout("15 seconds")), { signal });
+    try {
+      return await Effect.runPromise(restore.pipe(
+        Effect.provide(await this.transport(session)), Effect.scoped, Effect.timeout("15 seconds")), { signal });
+    } catch (err) {
+      if (await this.missingThread(err, session, threadId)) return true;
+      throw err;
+    }
   }
 
   async bindingThreads(expected: string | undefined, signal: AbortSignal) {
@@ -355,7 +395,7 @@ export class T3 {
   ): Promise<Prepared> {
     const session = await this.connect(expected, signal);
     const { project, root } = resolveProject(await this.projects(session), p);
-    const transport = p.session?.mcp;
+    const transport = p.session?.mcp ?? p.attentionMcp;
     const getConfig = Effect.gen(function* () {
       const t3 = yield* client;
       const config = yield* t3[WS_METHODS.serverGetConfig]({});
@@ -443,10 +483,10 @@ export class T3 {
         if (signal.aborted) return;
         if (p.thread.id !== threadId || p.thread.projectId !== row.projectId)
           throw new Problem(503, "thread_mismatch");
-        if (binding) {
+        if (binding && !p.thread.archivedAt && !p.thread.deletedAt) {
           const server = binding.server;
           if (!binding.connected()) return;
-          if (p.thread.archivedAt || (p.thread.worktreePath ? canonical(p.thread.worktreePath) : root) !== row.root)
+          if ((p.thread.worktreePath ? canonical(p.thread.worktreePath) : root) !== row.root)
             throw new Problem(409, "thread_unavailable");
           const previous = p.thread.toolOverrides;
           if (previous?.mcpServers?.[server] !== true) {
@@ -486,10 +526,15 @@ export class T3 {
         if (action.type === "thread.auto-settle") return;
       }
     });
-    await Effect.runPromise(
-      loop.pipe(Effect.provide(await this.transport(session)), Effect.scoped),
-      { signal },
-    );
+    try {
+      await Effect.runPromise(
+        loop.pipe(Effect.provide(await this.transport(session)), Effect.scoped),
+        { signal },
+      );
+    } catch (err) {
+      if (await this.missingThread(err, session, threadId)) throw new Problem(404, "thread_deleted");
+      throw err;
+    }
   }
 
   async follow(
@@ -711,9 +756,15 @@ export class T3 {
         Stream.runDrain,
       );
     });
-    await Effect.runPromise(
-      track.pipe(Effect.provide(protocol), Effect.scoped),
-      { signal },
-    );
+    try {
+      await Effect.runPromise(
+        track.pipe(Effect.provide(protocol), Effect.scoped),
+        { signal },
+      );
+    } catch (err) {
+      if (row.createdAt && await this.missingThread(err, session, threadId))
+        throw new Problem(404, "thread_deleted");
+      throw err;
+    }
   }
 }

@@ -11,7 +11,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { createServer as createTlsServer } from "node:https";
-import { Problem, type Config } from "./config.ts";
+import { deliveryPolicy, Problem, type Config } from "./config.ts";
 import { type Gate, problem, reached } from "./gate.ts";
 import { publicRun } from "./store.ts";
 
@@ -161,7 +161,10 @@ export function server(config: Config, gate: Gate) {
         res.setHeader("X-Max-File-Bytes", String(limit));
         if (Number(req.headers["content-length"]) > limit) throw new Problem(413, "file_too_large");
         const k = key();
-        if (expect) res.writeContinue();
+        if (expect) {
+          api.checkUpload(id);
+          res.writeContinue();
+        }
         const result = await api.upload(id, k, info, req.iterator({ destroyOnReturn: false }), authorize);
         return send(res, result.reused ? 200 : 201, result);
       }
@@ -320,6 +323,15 @@ export function server(config: Config, gate: Gate) {
 export async function listenAdmin(path: string, config: Config, gate: Gate) {
   const app = createServer(async (req, res) => {
     try {
+      const policy = /^\/admin\/v1\/sessions\/([a-f0-9-]{36})\/delivery-policy$/.exec(req.url ?? "");
+      if (policy && req.method === "POST") {
+        const patch = deliveryPolicy.safeParse(await json(req));
+        if (!patch.success) throw new Problem(422, "invalid_delivery_policy");
+        const id = policy[1]!;
+        gate.read(config.authorize(req.headers.authorization), id);
+        if (gate.sessions.bindings.get(id)) throw new Problem(409, "attached_thread");
+        return send(res, 200, { deliveryPolicy: gate.sessions.setPolicy(id, patch.data) });
+      }
       if (req.url === "/admin/v1/bindings" && req.method === "POST") {
         const data = await json(req);
         const result = await gate.binding(req.headers.authorization, data).catch(err => { throw problem(err); });

@@ -11,6 +11,8 @@ t3:
 profiles:
   forge-repair:
     autoSettle: true
+    # Requires a disabled Gate MCP server registered for the Forge project.
+    attentionMcp: true
     workspace: /absolute/path/to/forge
     title: "Forge repair — {{version}}"
     promptFile: prompts/forge-repair.md

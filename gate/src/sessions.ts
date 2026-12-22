@@ -1,5 +1,7 @@
-import { ThreadBindings, eventText, type Metadata } from "./bindings.ts";
 import { htmlAvailable, sendHtml } from "./html.ts";
+import { ThreadBindings, eventText, type Metadata } from "./bindings.ts";
+import { inbound, initInbound, rejection, resumedDuring, type Rejection } from "./inbound.ts";
+import { attentionTools, controls, type Control } from "./controls.ts";
 import { message, prepareFiles, publishedFiles, type Message } from "./outgoing.ts";
 import { Artifacts, fileInfo, getFile, sendAlbum, sendFile, workspaceFile } from "./artifacts.ts";
 import { linkedRuns } from "./session-runs.ts";
@@ -16,7 +18,7 @@ import {
   type OrchestrationV2Command as Command,
   type OrchestrationV2ThreadProjection as Projection,
 } from "@t3tools/contracts";
-import { agentRequestLimit, Problem, hash, type Config } from "./config.ts";
+import { agentRequestLimit, Problem, hash, type Config, type DeliveryPolicy } from "./config.ts";
 import type { Store, Run } from "./store.ts";
 import type { T3 } from "./t3.ts";
 import type { Audit } from "./audit.ts";
@@ -37,7 +39,12 @@ type Pending = {
   commandId: string;
   text: string;
   mode: string | null;
+  sourceMessageId: string | null;
+  suspended: number | null;
 };
+
+const inbox = `SELECT i.*,d.sourceMessageId,d.suspended FROM inbox i
+  LEFT JOIN inbox_delivery d USING(messageId) WHERE i.id=? AND i.text IS NOT NULL ORDER BY i.n`;
 
 const live = (s: Row) => ["open", "closing", "cancelling"].includes(s.state);
 const finishPrompt =
@@ -58,14 +65,31 @@ export class Sessions {
   private readonly store: Store;
   private readonly config: Config;
   private readonly audit: Audit;
+  private readonly t3: Partial<Pick<T3, "attention">>;
   private readonly stop = new AbortController();
+  private readonly attentionBusy = new Set<string>();
   private readonly db;
-  constructor(store: Store, config: Config, audit: Audit) {
+  constructor(store: Store, config: Config, audit: Audit, t3: Partial<Pick<T3, "attention">> = {}) {
     this.store = store;
     this.config = config;
     this.audit = audit;
+    this.t3 = t3;
     this.db = store.db;
     this.bindings = new ThreadBindings(store);
+    // Snapshot the profile once for sessions and attachments from older Gate versions.
+    const missing = this.db.prepare(`SELECT s.id,r.profile FROM sessions s JOIN runs r USING(id)
+        LEFT JOIN session_inbound i USING(id) WHERE i.id IS NULL`).all();
+    if (missing.length) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const row of missing)
+          initInbound(this.db, String(row.id), config.profiles[String(row.profile)]?.session?.deliveryPolicy);
+        this.db.exec("COMMIT");
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
+    }
     this.artifacts = new Artifacts(this.db);
     this.support = new Support(this.db, config);
     store.invitations.onRevoke = id => this.support.revoked(id);
@@ -137,8 +161,12 @@ export class Sessions {
   }
   snapshot(id: string) {
     const s = this.get(id);
+    const { deliveryPolicy, suspended, deleted } = inbound(this.db, id);
     return {
       sessionId: id,
+      deliveryPolicy,
+      inboundSuspended: suspended,
+      threadDeleted: deleted,
       expiresAt: s.expires ? new Date(s.expires).toISOString() : null,
       state: s.state,
       agentState: s.agent,
@@ -270,11 +298,77 @@ export class Sessions {
     return opts;
   }
   private pending(id: string) {
-    return this.db
-      .prepare(
-        "SELECT * FROM inbox WHERE id=? AND text IS NOT NULL ORDER BY n LIMIT 1",
-      )
-      .get(id) as Pending | undefined;
+    return this.db.prepare(inbox + " LIMIT 1").get(id) as Pending | undefined;
+  }
+  setPolicy(id: string, patch: Partial<DeliveryPolicy>) {
+    if (this.get(id).state !== "open") throw new Problem(409, "session_closed");
+    const policy = { ...inbound(this.db, id).deliveryPolicy, ...patch };
+    this.db.prepare("UPDATE session_inbound SET allowSettled=?,allowSnoozed=? WHERE id=?")
+      .run(Number(policy.allowSettled), Number(policy.allowSnoozed), id);
+    this.audit.write("session.policy", { id, allowSettled: +policy.allowSettled, allowSnoozed: +policy.allowSnoozed });
+    return policy;
+  }
+  private received(s: Row, messageId: string, mode: string) {
+    if (!this.clearPending(s.id, messageId)) return;
+    this.write(s, "message.dispatched", { messageId, mode });
+  }
+  private clearPending(id: string, messageId: string) {
+    const { changes } = this.db
+      .prepare("UPDATE inbox SET text=NULL WHERE id=? AND messageId=? AND text IS NOT NULL")
+      .run(id, messageId);
+    if (changes) this.db.prepare("DELETE FROM inbox_delivery WHERE messageId=?").run(messageId);
+    return changes;
+  }
+  private rejectPending(s: Row, reason: Rejection, p?: Projection) {
+    for (const item of this.db.prepare(inbox).all(s.id) as Pending[]) {
+      const { messageId } = item;
+      if (item.mode && reason !== "thread_deleted") {
+        if (!p) {
+          // The RPC may already be on the wire. Even a quick resume must not
+          // retry it if the next projection shows that it wasn't delivered.
+          this.db.prepare(`INSERT INTO inbox_delivery(messageId,suspended) VALUES (?,1)
+            ON CONFLICT(messageId) DO UPDATE SET suspended=1`).run(messageId);
+          continue;
+        }
+        if (this.projected(p, messageId)) {
+          this.received(s, messageId, JSON.parse(item.mode).type);
+          continue;
+        }
+      }
+      this.reject(s, item, item.suspended ? "inbound_suspended" : reason);
+    }
+  }
+  private reject(s: Row, item: Pick<Pending, "messageId" | "sourceMessageId" | "text">, reason: Rejection) {
+    const { messageId, sourceMessageId } = item;
+    if (!this.clearPending(s.id, messageId)) return;
+    this.write(s, "message.rejected", {
+      messageId, reason, retryable: false, ...(sourceMessageId && { sourceMessageId }),
+    });
+    // A client-requested finish is itself a prompt. Never wake a protected
+    // thread or leave the session closing forever when that prompt is refused.
+    if (item.text === finishPrompt && s.state === "closing") {
+      s.state = "failed";
+      this.write(s, "session.failed");
+    }
+  }
+  private projected(p: Projection, messageId: string) {
+    return p.runs.some(r => r.userMessageId === messageId) ||
+      p.turnItems.some(i => i.type === "user_message" && i.messageId === messageId);
+  }
+  private checkInbound(s: Row, p: Projection) {
+    if (p.thread.deletedAt) {
+      this.deleted(s.id);
+      return "thread_deleted";
+    }
+    const reason = rejection(p, inbound(this.db, s.id));
+    const item = this.pending(s.id);
+    if (item && reason) this.change(s.id, current => this.rejectPending(current, reason, p));
+    else if (item?.suspended) this.change(s.id, current => {
+      if (this.projected(p, item.messageId))
+        this.received(current, item.messageId, JSON.parse(item.mode!).type);
+      else this.reject(current, item, "inbound_suspended");
+    });
+    return reason;
   }
   disconnect(id: string) {
     if (!this.bindings.get(id)) throw new Problem(404, "binding_not_found");
@@ -333,12 +427,19 @@ export class Sessions {
           "INSERT INTO inbox(id,key,fingerprint,messageId,commandId,text) VALUES (?,?,?,?,?,?)",
         )
         .run(id, key, fingerprint, messageId, randomUUID(), text);
+      if (metadata?.messageId)
+        this.db.prepare("INSERT INTO inbox_delivery(messageId,sourceMessageId) VALUES (?,?)")
+          .run(messageId, metadata.messageId);
       if (action === "messages")
         this.write(s, "message.accepted", { messageId });
       else {
         s.state = action === "finish" ? "closing" : "cancelling";
         this.write(s, "session." + s.state);
       }
+      const { suspended, deleted } = inbound(this.db, id);
+      if (text && (deleted || suspended))
+        this.reject(s, { messageId, text, sourceMessageId: metadata?.messageId ?? null },
+          deleted ? "thread_deleted" : "inbound_suspended");
       return { messageId, reused: false };
     });
   }
@@ -355,6 +456,73 @@ export class Sessions {
     if (!row) throw new Problem(404, "unknown_thread");
     return String(row.id);
   }
+  private controlScope(id: string, bindingId?: unknown) {
+    const row = this.store.get(id);
+    if (this.db.prepare("SELECT 1 FROM spawn_mcp WHERE id=?").get(id)) {
+      this.config.checkSpawn(row.grantId, row.profile);
+      if (!this.config.profiles[row.profile]?.attentionMcp) throw new Problem(403, "attention_disabled");
+      return { attentionOnly: true };
+    }
+    this.checkVersion(id, 1);
+    const opts = this.options(id);
+    if (bindingId === undefined && opts.mcp !== true) throw new Problem(403, "controls_disabled");
+    const state = this.get(id).state;
+    if (bindingId === undefined && !row.grantId.startsWith("invite:") &&
+        ["finished", "cancelled", "failed"].includes(state)) {
+      this.token(id);
+      return { attentionOnly: true };
+    }
+    this.checkDelivery(id);
+    return { attentionOnly: false, html: htmlAvailable, files: !!opts.artifacts?.enabled, send: opts.notify };
+  }
+  private async attention(thread: string, id: string, bindingId: unknown, action: Control, reason?: string) {
+    if (!this.t3.attention) throw new Problem(503, "attention_unavailable");
+    if (this.attentionBusy.has(thread)) throw new Problem(409, "attention_busy");
+    this.attentionBusy.add(thread);
+    const authorize = () => {
+      this.stop.signal.throwIfAborted();
+      if (this.fromThread(thread, bindingId) !== id) throw new Problem(409, "binding_disconnected");
+      this.controlScope(id, bindingId);
+    };
+    try {
+      const set = action === "get_attention" ? undefined : action === "request_attention";
+      const requested = await this.t3.attention({ ...this.store.get(id), threadId: thread },
+        set, this.stop.signal, authorize);
+      authorize();
+      // The T3 tag is authoritative. Only the optional explanation is local.
+      if (!requested) this.db.prepare("DELETE FROM thread_attention WHERE threadId=?").run(thread);
+      else if (set) this.db.prepare(`INSERT INTO thread_attention(threadId,reason,requestedAt) VALUES (?,?,?)
+        ON CONFLICT(threadId) DO UPDATE SET reason=coalesce(excluded.reason,thread_attention.reason)`)
+        .run(thread, reason ?? null, new Date().toISOString());
+      if (set !== undefined) this.audit.write(action, { id });
+      const note = this.db.prepare("SELECT reason,requestedAt FROM thread_attention WHERE threadId=?").get(thread);
+      return { requested, reason: note?.reason ?? null, requestedAt: note?.requestedAt ?? null };
+    } finally {
+      this.attentionBusy.delete(thread);
+    }
+  }
+  private control(thread: string, id: string, bindingId: unknown, action: Control, data: unknown) {
+    const parsed = controls[action].input.safeParse(data);
+    if (!parsed.success) throw new Problem(422, "invalid_control");
+    const reason = "reason" in parsed.data ? parsed.data.reason : undefined;
+    const scope = this.controlScope(id, bindingId);
+    if (Object.hasOwn(attentionTools, action)) return this.attention(thread, id, bindingId, action, reason);
+    if (scope.attentionOnly) throw new Problem(409, "no_active_session");
+    if (action === "get_inbound_status") return inbound(this.db, id);
+    this.change(id, s => {
+      if (action === "suspend_inbound") {
+        this.db.prepare(`UPDATE session_inbound SET suspendedAt=coalesce(suspendedAt,?),
+          reason=coalesce(?,reason),resumedAt=NULL WHERE id=?`)
+          .run(new Date().toISOString(), reason ?? null, id);
+        this.rejectPending(s, "inbound_suspended");
+      } else {
+        this.db.prepare(`UPDATE session_inbound SET suspendedAt=NULL,reason=NULL,resumedAt=?
+          WHERE id=? AND suspendedAt IS NOT NULL`).run(Date.now(), id);
+      }
+    });
+    this.audit.write(action, { id });
+    return inbound(this.db, id);
+  }
   subscribe(thread: string, data: unknown, signal: AbortSignal) {
     return this.support.subscribe(this.fromThread(thread), data, signal);
   }
@@ -364,20 +532,22 @@ export class Sessions {
     if (this.get(id).state === "revoked") throw new Problem(403, "session_revoked");
     return opts;
   }
+  checkUpload(id: string) {
+    this.checkHttpWriter(id);
+    if (this.get(id).state !== "open") throw new Problem(409, "session_closed");
+    this.checkDelivery(id);
+    const { deleted, suspended } = inbound(this.db, id);
+    if (deleted || suspended) throw new Problem(409, deleted ? "thread_deleted" : "inbound_suspended");
+  }
   upload(
     id: string, key: string, info: ReturnType<typeof fileInfo>,
     source: AsyncIterable<Buffer>, authorize: () => void,
   ) {
     const opts = this.fileOptions(id);
-    const check = () => {
-      this.checkHttpWriter(id);
-      if (this.get(id).state !== "open") throw new Problem(409, "session_closed");
-      this.checkDelivery(id);
-    };
-    check();
+    this.checkUpload(id);
     return this.artifacts.stage(source, info, opts.maxFileSizeMB * 1_000_000, file => {
       authorize();
-      check();
+      this.checkUpload(id);
       const receipt = this.artifacts.insert(id, file, opts.retentionHours, key);
       return { reused: receipt.reused, value: { ...receipt, ...info, size: file.size } };
     });
@@ -387,7 +557,7 @@ export class Sessions {
     this.checkVersion(id, 1);
     this.checkDelivery(id);
     this.fileOptions(id);
-    if (action === "file_tools") return { send: this.options(id).notify, html: htmlAvailable };
+    if (action === "file_tools") return { send: this.options(id).notify };
     if (action === "get_file") {
       const input = getFile.safeParse(data);
       if (!input.success) throw new Problem(422, "invalid_artifact");
@@ -478,6 +648,9 @@ export class Sessions {
       action = "message";
       data = input.data;
     }
+    if (action === "control_tools") return this.controlScope(id, bindingId);
+    if (typeof action === "string" && Object.hasOwn(controls, action))
+      return this.control(thread, id, bindingId, action as Control, data);
     if (bindingId !== undefined) {
       this.checkDelivery(id);
       if (action === "binding_info") {
@@ -555,6 +728,7 @@ export class Sessions {
     this.change(id, (s) => {
       s.state = state;
       if (state !== "finished") s.result = null;
+      this.db.prepare("DELETE FROM inbox_delivery WHERE messageId IN (SELECT messageId FROM inbox WHERE id=?)").run(id);
       this.db.prepare("UPDATE inbox SET text=NULL WHERE id=?").run(id);
       this.write(s, "session." + state, s.result ? JSON.parse(s.result) : {});
     });
@@ -562,16 +736,21 @@ export class Sessions {
   }
   private accepted(id: string, c: Command) {
     if (c.type !== "message.dispatch") return;
-    this.change(id, (s) => {
-      const { changes } = this.db
-        .prepare("UPDATE inbox SET text=NULL WHERE id=? AND messageId=? AND text IS NOT NULL")
-        .run(id, c.messageId);
-      if (!changes) return;
-      this.write(s, "message.dispatched", {
-        messageId: c.messageId,
-        mode: c.dispatchMode.type,
-      });
+    this.change(id, s => this.received(s, c.messageId, c.dispatchMode.type));
+  }
+  private deleted(id: string) {
+    this.change(id, s => {
+      this.db.prepare("UPDATE session_inbound SET deleted=1 WHERE id=?").run(id);
+      this.db.prepare("UPDATE thread_bindings SET restored=1 WHERE id=?").run(id);
+      if (s.agent !== "unknown") {
+        s.agent = "unknown";
+        this.write(s, "agent.unknown");
+      }
+      this.rejectPending(s, "thread_deleted");
     });
+    this.observed.delete(id);
+    this.clearContext(id);
+    this.audit.write("session.thread_deleted", { id });
   }
   private unavailable(id: string, s: Row) {
     this.observed.delete(id);
@@ -585,18 +764,31 @@ export class Sessions {
     active: Projection["runs"][number] | undefined, queued: boolean, waiting: boolean) {
     const item = this.pending(id);
     if (!item) return null;
-    const mode = item.mode
-      ? JSON.parse(item.mode)
-      : active && !queued && this.options(id).delivery === "auto"
-        ? { type: "steer_active", targetRunId: active.id }
-        : active || queued || waiting
-          ? { type: "queue_after_active" }
-          : { type: "start_immediately" };
-    if (!item.mode)
+    type Dispatch = Extract<Command, { type: "message.dispatch" }>;
+    let mode: Dispatch["dispatchMode"];
+    let intent: "steer" | "auto" | undefined;
+    if (item.mode) {
+      // Pre-steer journals stored only the mode and always used auto.
+      const { deliveryIntent, ...saved } = JSON.parse(item.mode);
+      mode = saved;
+      if (mode.type === "steer_active") intent = deliveryIntent ?? "auto";
+    } else {
+      const delivery = this.options(id).delivery;
+      // Explicit steer lets T3 deliver as soon as the provider starts. A
+      // deferred steer can itself appear as queued in the next projection.
+      const blocked = queued && (delivery !== "steer" ||
+        p.runs.some(r => r.status === "queued" && r.queueHeld));
+      if (active && !waiting && !blocked && delivery !== "queue") {
+        mode = { type: "steer_active", targetRunId: active.id };
+        intent = delivery;
+      } else {
+        mode = active || queued || waiting ? { type: "queue_after_active" } : { type: "start_immediately" };
+      }
       this.db
         .prepare("UPDATE inbox SET mode=? WHERE messageId=?")
-        .run(JSON.stringify(mode), item.messageId);
-    const dispatch: Extract<Command, {type: "message.dispatch"}> = {
+        .run(JSON.stringify({ ...mode, deliveryIntent: intent }), item.messageId);
+    }
+    const dispatch: Dispatch = {
       type: "message.dispatch",
       createdBy: "user",
       creationSource: "server",
@@ -606,18 +798,23 @@ export class Sessions {
       text: item.text,
       attachments: [],
       dispatchMode: mode,
-      ...(mode.type === "steer_active" ? { deliveryIntent: "auto" as const } : {}),
+      ...(intent && { deliveryIntent: intent }),
     };
     // If T3 already projected this message before its RPC receipt was
     // lost, record delivery without issuing another command.
-    if (item.mode && (p.runs.some(r => r.userMessageId === item.messageId) ||
-        p.turnItems.some(i => i.type === "user_message" && i.messageId === item.messageId))) {
+    if (item.mode && this.projected(p, item.messageId)) {
       this.accepted(id, dispatch);
       return 0;
     }
     return dispatch;
   }
-  private sharedStep(row: Run, p: Projection, s: Row): Command | number {
+  private sharedStep(row: Run, p: Projection, s: Row): Command | number | null {
+    const blocked = this.checkInbound(s, p);
+    if (blocked === "thread_deleted") return null;
+    if (p.thread.archivedAt) {
+      this.unavailable(row.id, s);
+      return 1500;
+    }
     const active = p.runs.find(r => ["running", "starting", "preparing", "waiting"].includes(r.status));
     const queued = p.runs.some(r => r.status === "queued");
     const waiting = active?.status === "waiting" || p.runtimeRequests.some(r => r.status === "pending");
@@ -626,14 +823,24 @@ export class Sessions {
       state.agent = agent;
       this.write(state, agent === "running" ? "agent.started" : "agent." + agent);
     });
-    return this.dispatch(row.id, ThreadId.make(row.threadId), p, active, queued, waiting)
-      ?? (agent === "idle" ? 1500 : 700);
+    const command = blocked ? null : this.dispatch(row.id, ThreadId.make(row.threadId), p, active, queued, waiting);
+    return command ?? (agent === "idle" ? 1500 : 700);
   }
   private step(row: Run, p: Projection): Command | number | null {
     const id = row.id;
     const threadId = ThreadId.make(row.threadId);
     const s = this.get(id);
     if (!live(s)) return null;
+    const blocked = this.checkInbound(s, p);
+    if (blocked === "thread_deleted" || (s.state === "closing" && !live(this.get(id)))) return null;
+    if (p.thread.archivedAt) {
+      if (s.state === "cancelling") {
+        this.end(id, "cancelled");
+        return null;
+      }
+      this.unavailable(id, s);
+      return 1500;
+    }
     const latest = p.runs.at(-1);
     if (!latest) return 300;
     const messages = new Set([row.messageId]);
@@ -666,9 +873,12 @@ export class Sessions {
     }
     // A manual turn is never a delivery target or a public completion.
     // Pause rather than steering the user's work or forwarding their answer.
-    if (!owned.has(current.id) ||
-        p.runs.some(r => r.status === "queued" && !owned.has(r.id))) {
+    const foreignQueue = p.runs.some(r => r.status === "queued" && !owned.has(r.id));
+    if (!owned.has(current.id) || foreignQueue) {
       this.unavailable(id, s);
+      if (!blocked && !active && !queued && !foreignQueue &&
+          !p.runtimeRequests.some(r => r.status === "pending") && resumedDuring(this.db, id, latest))
+        return this.dispatch(id, threadId, p, undefined, false, false) ?? 1000;
       return 1000;
     }
     const failure = p.turnItems.findLast(i => i.runId === latest.id && i.type === "error");
@@ -704,7 +914,7 @@ export class Sessions {
       // Internal cursor only. An automatic handoff is not a new public turn.
       this.db.prepare("UPDATE sessions SET lastRun=? WHERE id=?").run(current.id, id);
     }
-    const dispatch = this.dispatch(id, threadId, p, active, !!queued, waiting);
+    const dispatch = blocked ? null : this.dispatch(id, threadId, p, active, !!queued, waiting);
     if (dispatch !== null) return dispatch;
     if (agent === "idle") {
       if (latest.status !== "completed") {
@@ -753,6 +963,12 @@ export class Sessions {
       const binding = this.bindings.get(id);
       const row = this.store.get(id);
       if (binding) row.threadId = binding.threadId;
+      if (inbound(this.db, id).deleted) {
+        if (s.state === "cancelling") this.end(id, "cancelled");
+        else if (s.state === "closing") this.end(id, "failed");
+        else await delay(1500, undefined, { signal });
+        continue;
+      }
       if (!row.createdAt) {
         if (row.finishedAt) {
           this.end(id, "failed");
@@ -791,8 +1007,12 @@ export class Sessions {
             needsHistory: () => !!this.pending(id)?.mode,
             activate: () => this.db.prepare("UPDATE thread_bindings SET ready=1 WHERE id=?").run(id) },
         );
-      } catch {
+      } catch (err) {
         if (signal.aborted) return;
+        if (err instanceof Problem && err.message === "thread_deleted") {
+          if (live(this.get(id))) this.deleted(id);
+          continue;
+        }
         if (this.get(id).agent !== "unknown") {
           this.unavailable(id, this.get(id));
           this.audit.write("session.rpc_unavailable", { id });

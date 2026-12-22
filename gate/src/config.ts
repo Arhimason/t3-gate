@@ -25,6 +25,11 @@ const name = z
   .refine((s) => !Object.hasOwn(Object.prototype, s));
 const text = z.string().trim().min(1);
 const count = z.int().positive();
+export const deliveryPolicy = z.strictObject({
+  allowSettled: z.boolean().optional(),
+  allowSnoozed: z.boolean().optional(),
+});
+export type DeliveryPolicy = Required<z.infer<typeof deliveryPolicy>>;
 const parameter = z.strictObject({
   type: z.literal("string").default("string"),
   required: z.boolean().default(false),
@@ -36,6 +41,7 @@ const parameter = z.strictObject({
 });
 const profileSchema = z.strictObject({
   autoSettle: z.boolean().optional(),
+  attentionMcp: z.boolean().optional(),
   mode: z.enum(["spawn", "session"]).default("spawn"),
   session: z
     .strictObject({
@@ -49,7 +55,8 @@ const profileSchema = z.strictObject({
         }).refine(mcp => mcp.contract !== 2 ||
           (mcp.server === "inset" && mcp.clientContext === true)),
       ]).optional(),
-      delivery: z.enum(["auto", "queue"]).default("auto"),
+      delivery: z.enum(["steer", "auto", "queue"]).default("steer"),
+      deliveryPolicy: deliveryPolicy.optional(),
       maxMessages: count.optional(),
       maxNotifications: count.optional(),
       maxDurationSeconds: count.max(31536000).optional(),
@@ -173,7 +180,9 @@ export function loadConfig(file: string) {
   if (!Object.keys(profiles).length) throw Error("No profiles");
   for (const [id, p] of Object.entries(profiles)) {
     if (p.mode === "session") {
-      p.session ??= { delivery: "auto", notify: true };
+      if (p.attentionMcp !== undefined)
+        throw Error(id + ": attentionMcp is for spawn profiles, use session.mcp for sessions");
+      p.session ??= { delivery: "steer", notify: true };
       if (typeof p.session.mcp === "object" && p.session.mcp.contract === 2 && !p.session.notify)
         throw Error(id + ": inset contract 2 requires public notifications");
       if (p.session.artifacts?.enabled && typeof p.session.mcp === "object" && p.session.mcp.contract === 2)
@@ -234,19 +243,22 @@ export function loadConfig(file: string) {
     }
     throw new Problem(401, "unauthorized");
   }
-  function sessionToken(grantId: string, profile: string, id: string) {
+  function grantDigest(grantId: string, profile: string, mode: Profile["mode"]) {
     for (const [g, digest] of keys) {
       if (
         g.id === grantId &&
         g.profiles.includes(profile) &&
-        profiles[profile]?.mode === "session" &&
+        profiles[profile]?.mode === mode &&
         (!g.limits.expiresAt || Date.parse(g.limits.expiresAt) > Date.now())
       )
-        return createHmac("sha256", digest)
-          .update(JSON.stringify(["session", g.id, profile, id]))
-          .digest("base64url");
+        return digest;
     }
     throw new Problem(403, "grant_revoked");
+  }
+  function sessionToken(grantId: string, profile: string, id: string) {
+    return createHmac("sha256", grantDigest(grantId, profile, "session"))
+      .update(JSON.stringify(["session", grantId, profile, id]))
+      .digest("base64url");
   }
   return {
     listen,
@@ -256,6 +268,9 @@ export function loadConfig(file: string) {
     profiles,
     authorize,
     sessionToken,
+    checkSpawn(grantId: string, profile: string) {
+      grantDigest(grantId, profile, "spawn");
+    },
   };
 }
 

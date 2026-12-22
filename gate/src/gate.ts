@@ -1,4 +1,4 @@
-import { bindingAdmin } from "./bindings.ts";
+import { bindingAdmin, type Binding } from "./bindings.ts";
 import type { Access } from "./invitations.ts";
 import { Settlements } from "./settlements.ts";
 import { Sessions } from "./sessions.ts";
@@ -43,7 +43,7 @@ export class Gate {
   private readonly settlements: Settlements;
   readonly audit: Audit;
   private readonly t3: Pick<T3, "prepare" | "health" | "follow"> &
-    Partial<Pick<T3, "interact" | "bindingTarget" | "bindingThreads" | "restoreBinding">>;
+    Partial<Pick<T3, "interact" | "bindingTarget" | "bindingThreads" | "restoreBinding" | "attention">>;
   private readonly stop = new AbortController();
   private readonly workers = new Set<Promise<void>>();
   private readonly updates = new EventEmitter().setMaxListeners(0);
@@ -54,7 +54,7 @@ export class Gate {
     this.t3 = t3;
     this.store = new Store(config.database);
     this.audit = new Audit(config.database);
-    this.sessions = new Sessions(this.store, config, this.audit);
+    this.sessions = new Sessions(this.store, config, this.audit, t3);
     this.settlements = new Settlements(
       this.store,
       this.audit,
@@ -88,9 +88,15 @@ export class Gate {
     const grant = this.config.authorize(header, req.profile);
     const bindings = this.sessions.bindings;
     const list = bindings.list(grant, req);
-    if (req.action === "list") return list;
-    if (req.action === "disconnect") {
+    const describe = (binding: Binding) => {
+      const { deliveryPolicy, inboundSuspended, threadDeleted } = this.sessions.snapshot(binding.id);
+      return { ...binding, deliveryPolicy, inboundSuspended, threadDeleted };
+    };
+    if (req.action === "list") return list.map(describe);
+    if (req.action === "disconnect" || req.action === "policy") {
       if (!list.some(b => b.id === req.id)) throw new Problem(404, "binding_not_found");
+      if (req.action === "policy")
+        return { deliveryPolicy: this.sessions.setPolicy(req.id, req.deliveryPolicy) };
       this.sessions.disconnect(req.id);
       return { disconnected: true };
     }
@@ -104,7 +110,7 @@ export class Gate {
       throw new Problem(503, "binding_unavailable");
     if (req.action === "threads") return this.t3.bindingThreads(env, signal);
     const prior = list.find(b => b.threadId === req.threadId);
-    if (prior && req.action === "attach" && prior.destination === req.destination) return prior;
+    if (prior && req.action === "attach" && prior.destination === req.destination) return describe(prior);
     bindings.check(grant, req.threadId, req.action === "attach" ? req : undefined);
     const dest = await this.t3.bindingTarget(req.threadId, req.server, env, signal);
     if (req.action === "check") {
@@ -114,7 +120,7 @@ export class Gate {
     const binding = bindings.create(grant, profile, req, dest);
     this.audit.write("binding.attached", { id: binding.id });
     this.watchSession(binding.id);
-    return binding;
+    return describe(binding);
   }
 
   async health() {
@@ -205,6 +211,10 @@ export class Gate {
       prepared.prompt +=
         "\n\n" +
         instructions(this.config.database, p.session.notify, p.session.mcp);
+    else if (p.attentionMcp)
+      prepared.prompt += "\n\nIf there is unresolved work or a decision requiring the owner's attention, " +
+        "use the gate MCP tool request_attention with a short reason before ending the turn. " +
+        "Leave routine successful runs unmarked. Find the tool via tool discovery if needed.";
     let delivery;
     try {
       delivery = await this.t3.prepare(
@@ -315,7 +325,8 @@ export class Gate {
       .supervise(id, this.t3, this.stop.signal)
       .then(() => {
         if (!binding) this.settle(id);
-        else if (!this.stop.signal.aborted && binding.previous !== 1) this.restoreBinding(binding);
+        else if (!this.stop.signal.aborted && binding.previous !== 1 && !this.sessions.snapshot(id).threadDeleted)
+          this.restoreBinding(binding);
       })
       .catch((err) => {
         if (!this.stop.signal.aborted)
@@ -394,8 +405,8 @@ export class Gate {
           );
         // Zero transmissions is the only locally provable failure. A lost reply
         // can mean a live agent, so keep its slot until T3 confirms the outcome.
-        const status =
-          expired && !row.attempts && !row.createdAt ? "failed" : "unknown";
+        const status = issue === "thread_deleted" || (expired && !row.attempts && !row.createdAt)
+          ? "failed" : "unknown";
         if (row.status !== status || issue !== row.issue) {
           row = this.store.record(id, { status, issue });
           this.updates.emit(id, row);

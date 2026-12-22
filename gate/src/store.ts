@@ -1,4 +1,5 @@
 import { Invitations, type Access } from "./invitations.ts";
+import { initInbound } from "./inbound.ts";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -145,6 +146,21 @@ export class Store {
         text TEXT, mode TEXT, UNIQUE(id,key)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS pending ON inbox(id,n) WHERE text IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS session_inbound (
+        id TEXT PRIMARY KEY REFERENCES sessions(id),
+        allowSettled INTEGER NOT NULL, allowSnoozed INTEGER NOT NULL,
+        suspendedAt TEXT, reason TEXT, resumedAt INTEGER, deleted INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS inbox_delivery (
+        messageId TEXT PRIMARY KEY REFERENCES inbox(messageId),
+        sourceMessageId TEXT, suspended INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS spawn_mcp (
+        id TEXT PRIMARY KEY REFERENCES runs(id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS thread_attention (
+        threadId TEXT PRIMARY KEY, reason TEXT, requestedAt TEXT NOT NULL
+      ) STRICT;
       -- Additive migration. Do not change the positional inserts used by v1.
       -- Public event cursors and private context revisions are independent.
       CREATE TABLE IF NOT EXISTS support_sessions (
@@ -327,6 +343,8 @@ export class Store {
         this.db
           .prepare("INSERT INTO pending_settlements(id) VALUES (?)")
           .run(id);
+      if (!reused && p.mode === "spawn" && p.attentionMcp)
+        this.db.prepare("INSERT INTO spawn_mcp(id) VALUES (?)").run(id);
       if (p.mode === "session") {
         const now = this.get(id).acceptedAt;
         const duration = Math.min(
@@ -344,6 +362,7 @@ export class Store {
               ? Date.parse(now) + duration * 1000
               : null,
           );
+        initInbound(this.db, id, p.session?.deliveryPolicy);
         // Launch commands are discarded after delivery. Keep negotiated MCP
         // versions for the entire session, including recovery after a restart.
         const mcp = p.session?.mcp;

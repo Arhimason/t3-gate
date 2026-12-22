@@ -1,5 +1,9 @@
 import { linkedRuns } from "./session-runs.ts";
+import { attentionTag } from "./controls.ts";
+import { Problem } from "./config.ts";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import { DateTime } from "effect";
 import {
   CommandId,
   ThreadId,
@@ -26,6 +30,7 @@ export function skipReason(
 ) {
   const t = p.thread;
   if (t.settledOverride === "settled") return "already_settled";
+  if (t.tags?.includes(attentionTag)) return "attention_required";
   if (
     t.settledOverride ||
     t.archivedAt ||
@@ -115,8 +120,10 @@ export class Settlements {
     this.active.add(id);
     try {
       if (!this.t3.interact) return done("unsupported");
+      let stale: Projection["thread"] | undefined;
       for (let attempt = 0; !this.signal.aborted; attempt++) {
         let reason: string | null = "unconfirmed";
+        let snapshot: Projection["thread"] | undefined;
         try {
           await this.t3.interact(
             row,
@@ -129,11 +136,24 @@ export class Settlements {
                 owned,
               );
               if (reason) return null;
+              // Completion bookkeeping can advance updatedAt just after a run
+              // ends. Retry once only when every other thread field is intact.
+              if (
+                stale &&
+                (DateTime.toEpochMillis(p.thread.updatedAt) <= DateTime.toEpochMillis(stale.updatedAt) ||
+                  !isDeepStrictEqual({ ...stale, updatedAt: p.thread.updatedAt }, p.thread))
+              ) {
+                reason = "server_refused";
+                return null;
+              }
+              snapshot = p.thread;
               reason = "unconfirmed";
               return {
                 type: "thread.auto-settle",
                 threadId: ThreadId.make(row.threadId),
-                commandId: CommandId.make("gate-settle:" + id),
+                // T3 replays rejections by command ID. Only a confirmed stale
+                // snapshot gets a new ID. Transport retries keep the same one.
+                commandId: CommandId.make("gate-settle:" + id + (stale ? ":retry" : "")),
                 snapshotAt: p.thread.updatedAt,
               };
             },
@@ -145,14 +165,20 @@ export class Settlements {
           return;
         } catch (e) {
           if (this.signal.aborted) return;
-          // Respect a server refusal, including a change after our snapshot.
+          if (e instanceof Problem && e.message === "thread_deleted") return done("thread_deleted");
           if (
             e &&
             typeof e === "object" &&
             "_tag" in e &&
             e._tag === "OrchestrationV2DispatchCommandError"
-          )
+          ) {
+            if (!stale && snapshot && "detail" in e &&
+                e.detail === `Thread ${row.threadId} changed before automatic settlement.`) {
+              stale = snapshot;
+              continue;
+            }
             return done("server_refused");
+          }
           if (attempt >= 5) return done("rpc_unavailable");
           await delay(500 * 2 ** attempt, undefined, { signal: this.signal });
         }

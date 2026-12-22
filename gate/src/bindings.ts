@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { hash, Problem, type Grant, type Profile } from "./config.ts";
+import { deliveryPolicy, hash, Problem, type Grant, type Profile } from "./config.ts";
+import { initInbound } from "./inbound.ts";
 import type { Store } from "./store.ts";
 
 // The adapter owns the mapping from opaque keys to its accounts and conversations.
@@ -14,10 +15,12 @@ export const bindingAdmin = z.discriminatedUnion("action", [
   z.strictObject({ ...scope, action: z.literal("threads") }),
   z.strictObject({ ...scope, action: z.literal("check"), threadId }),
   z.strictObject({ ...scope, action: z.literal("disconnect"), id: z.uuid() }),
-  z.strictObject({ ...scope, action: z.literal("attach"), threadId, destination: key, route: z.uuid() }),
+  z.strictObject({ ...scope, action: z.literal("attach"), threadId, destination: key, route: z.uuid(),
+    deliveryPolicy: deliveryPolicy.optional() }),
+  z.strictObject({ ...scope, action: z.literal("policy"), id: z.uuid(), deliveryPolicy }),
 ]);
 type Attach = Extract<z.infer<typeof bindingAdmin>, { action: "attach" }>;
-export type Binding = Omit<Attach, "action"> & {
+export type Binding = Omit<Attach, "action" | "deliveryPolicy"> & {
   id: string; grantId: string; since: number; signature: string; ready: number; previous: number | null;
 };
 export type Destination = {
@@ -120,6 +123,7 @@ export class ThreadBindings {
           dest.env, dest.projectId, dest.root, "attachment:" + id, randomUUID(), randomUUID(), now, now, now, now);
       db.prepare("INSERT INTO sessions(id,state,agent,seq,updated,expires) VALUES (?,'open','starting',1,?,?)")
         .run(id, now, ttl ? Date.now() + ttl * 1000 : null);
+      initInbound(db, id, { ...p.session?.deliveryPolicy, ...req.deliveryPolicy });
       db.prepare("INSERT INTO events VALUES (?,1,?,'session.created','{}')").run(id, now);
       db.prepare("INSERT INTO thread_bindings VALUES (?,?,?,?,?,?,?,?,0,?,0)")
         .run(id, req.threadId, req.server, req.account, req.destination, req.route, Date.now(), dest.signature, dest.previous === null ? null : Number(dest.previous));

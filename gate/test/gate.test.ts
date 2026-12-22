@@ -10,9 +10,10 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer, request } from "node:http";
 import { ORCHESTRATION_PROTOCOL_VERSION, type Project } from "@t3tools/contracts";
+import { DateTime } from "effect";
 import { loadConfig, parseInput, render, hash, Problem } from "../src/config.ts";
 import { Gate } from "../src/gate.ts";
-import { server } from "../src/http.ts";
+import { listenAdmin, server } from "../src/http.ts";
 import { Store, type Command } from "../src/store.ts";
 import { checkProjectMcp, resolveProject, T3 } from "../src/t3.ts";
 
@@ -350,6 +351,51 @@ test("metadata requires the session's grant and constrained identity fields", as
   assert.equal((await post("/" + plain.sessionId + "/adapter-messages", other, owner)).status, 202);
 });
 
+test("only the owning grant on the admin socket can update a session delivery policy", async t => {
+  const {root,config,path,key} = fixture(t);
+  const other = randomUUID();
+  writeFileSync(join(root,"other"),other);
+  Object.assign(config.profiles,{repair:{workspace:root,prompt:"session",mode:"session",
+    session:{deliveryPolicy:{allowSnoozed:true}}}});
+  writeFileSync(path,JSON.stringify(config));
+  const settings = loadConfig(path);
+  const gate = new Gate(settings,fake,true);
+  const grant = settings.authorize("Bearer "+key);
+  const {id} = gate["store"].reserve({grant,profile:"repair",key:"policy",fingerprint:"policy"},
+    settings.profiles.repair!,null,"env",root,prepared().cmd).run;
+  const socketPath = join(root,"admin.sock");
+  const admin = await listenAdmin(socketPath,settings,gate);
+  const app = server(settings,gate).listen(0,"127.0.0.1");
+  t.after(async () => {
+    for (const listener of [app,admin]) { listener.close(); listener.closeAllConnections(); }
+    await gate.close();
+  });
+  await once(app,"listening");
+  const addr = app.address();
+  assert.ok(addr && typeof addr !== "string");
+  const route = "/admin/v1/sessions/"+id+"/delivery-policy";
+  const patch = (token: string, body: object) => new Promise<{status:number,data:unknown}>((resolve,reject)=>{
+    const req = request({socketPath,path:route,method:"POST",agent:false,
+      headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"}},res=>{
+        let raw = "";
+        res.on("data",chunk=>raw+=chunk);
+        res.on("end",()=>resolve({status:res.statusCode!,data:JSON.parse(raw)}));
+      });
+    req.on("error",reject);
+    req.end(JSON.stringify(body));
+  });
+  const allow = {allowSettled:true};
+  assert.equal((await fetch("http://127.0.0.1:"+addr.port+route,{method:"POST",
+    headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},body:JSON.stringify(allow)})).status,404);
+  assert.equal((await patch(gate.sessions.token(id),allow)).status,401);
+  assert.equal((await patch(other,allow)).status,404);
+  assert.equal((await patch(key,{allowArchived:true})).status,422);
+  assert.equal((await patch(key,{allowSettled:"true"})).status,422);
+  assert.deepEqual(gate.sessions.snapshot(id).deliveryPolicy,{allowSettled:false,allowSnoozed:true});
+  assert.deepEqual(await patch(key,allow),{status:200,data:{deliveryPolicy:{allowSettled:true,allowSnoozed:true}}});
+  assert.deepEqual(gate.sessions.snapshot(id).deliveryPolicy,{allowSettled:true,allowSnoozed:true});
+});
+
 test("session cursor advances only through delivered events and tokens are scoped", async (t) => {
   const { api, store, reserve, key } = sessionFixture(t);
   const { id, threadId } = reserve("first");
@@ -405,6 +451,8 @@ test("settlement protects handoffs, manual steering, approvals and active work",
       runtimeRequests: [], turnItems: [], ...extra,
     } as unknown as Parameters<typeof skipReason>[0], "run", cancelled, new Set(["first"]));
   assert.equal(check(), null);
+  assert.equal(check({ tags: ["feature","gate:attention"] }), "attention_required");
+  assert.equal(check({ tags: ["attention","gate:attention-other"] }), null);
   for (const t of [{ pinnedAt: 1 }, { settledOverride: "active" }, { autoSettleDisabledAt: 1 },
     { archivedAt: 1 }, { snoozedUntil: 1 }, { pullRequests: [{ watch: {} }] }])
     assert.equal(check(t), "protected");
@@ -448,6 +496,49 @@ test("autoSettle waits for session end, including deliberate failure and cancel,
     assert.deepEqual(jobs.ready(),[row.id]);
     await Promise.all([jobs.process(row.id),jobs.process(row.id)]);
     assert.equal(calls,["failed","revoked"].includes(state)?0:1);
+    assert.deepEqual(jobs.ready(),[]);
+  }
+});
+
+test("settlement rechecks a stale timestamp once and honors later user changes and attention", async t => {
+  for (const scenario of ["time","tag","title","manual","unchanged","older","twice","other"]) {
+    const {store,reserve,root} = sessionFixture(t,true);
+    const row = reserve("stale");
+    store.record(row.id,{status:"completed",created:true,runId:"run"});
+    store.db.prepare("UPDATE sessions SET state='finished',lastRun='run' WHERE id=?").run(row.id);
+    let reads = 0;
+    const commandIds: string[] = [];
+    const audit = new Audit(join(root,"db"));
+    const log = t.mock.method(audit,"write",()=>{});
+    const jobs = new Settlements(store,audit,{
+      async interact(_, _signal, step, accepted) {
+        const changed = ++reads > 1;
+        const updatedAt = !changed || scenario === "unchanged" ? 1000 : scenario === "older" ? 500 : 2000;
+        const action = step({
+          thread:{updatedAt:DateTime.makeUnsafe(updatedAt),
+            tags:changed && scenario==="tag"?["gate:attention"]:[],
+            title:changed && scenario==="title"?"Edited":"Original"},
+          runs:[{id:"run",userMessageId:row.messageId,status:"completed"}],
+          turnItems:changed && scenario==="manual"?[{type:"user_message",messageId:"user"}]:[],
+          runtimeRequests:[],
+        } as unknown as Parameters<typeof step>[0]);
+        if (action === null) return;
+        assert.ok(typeof action!=="number" && action.type==="thread.auto-settle");
+        commandIds.push(action.commandId);
+        if (commandIds.length===1 || scenario==="twice") throw {
+          _tag:"OrchestrationV2DispatchCommandError",
+          detail:scenario==="other" ? "Not permitted." : `Thread ${row.threadId} changed before automatic settlement.`,
+        };
+        accepted(action);
+      }
+    },new AbortController().signal);
+    await jobs.process(row.id);
+    assert.equal(reads,scenario==="other"?1:2);
+    assert.equal(commandIds.length,["time","twice"].includes(scenario)?2:1);
+    assert.equal(new Set(commandIds).size,commandIds.length);
+    assert.equal(log.mock.calls[0]!.arguments[0],scenario==="time"?"thread.settled":"settle.skipped");
+    assert.equal(log.mock.calls[0]!.arguments[1]?.reason,
+      scenario==="time"?null:scenario==="tag"?"attention_required":scenario==="manual"?"manual_message":"server_refused");
     assert.deepEqual(jobs.ready(),[]);
   }
 });
@@ -589,6 +680,165 @@ function chainFixture(t: TestContext) {
   return { row, id, store, api, turn, step, read, page, enqueue, cancel, start, a, b, errors };
 }
 
+test("protected threads drain the whole inbox exactly once, even across a restart and policy change", async t => {
+  for (const [reason, thread] of [
+    ["thread_settled", { settledOverride: "settled" }],
+    ["thread_settled", { settledAt: DateTime.nowUnsafe() }],
+    ["thread_snoozed", { snoozedUntil: DateTime.makeUnsafe(Date.now() + 60000) }],
+    ["thread_archived", { archivedAt: DateTime.nowUnsafe() }],
+    ["thread_deleted", { deletedAt: DateTime.nowUnsafe() }],
+  ] as const) {
+    const { api, store, settings, reserve } = sessionFixture(t);
+    const opts = settings.profiles.repair!.session!;
+    opts.maxMessages = 10;
+    const run = reserve("protected");
+    const { id } = run;
+    const send = (key: string) => api.enqueue(id,key,"messages",{text:"private payload"},
+      { sender:{id:"123"},messageId:key });
+    const messages = [send("1"),send("2")];
+    const sample = (thread: object) => ({thread,runs:[{ id:"manual",status:"running",userMessageId:"local" }],
+      runtimeRequests:[],turnItems:[]} as unknown as Parameters<Sessions["step"]>[1]);
+    const command = api["step"](run, sample(thread));
+    assert.ok(command === null || typeof command === "number");
+    assert.deepEqual(api.snapshot(id).deliveryPolicy,{allowSettled:false,allowSnoozed:false});
+    const all = (await api.page(id,0,0,new AbortController().signal)).events;
+    assert.deepEqual(all.filter(e=>e.type==="message.rejected").map(e=>e.data), messages.map((m,i)=>({
+      messageId:m.messageId,sourceMessageId:String(i+1),reason,retryable:false,
+    })));
+    assert.doesNotMatch(JSON.stringify(all),/private payload/);
+    assert.equal(store.db.prepare("SELECT 1 FROM inbox WHERE text IS NOT NULL").get(),undefined);
+    assert.equal(store.db.prepare("SELECT 1 FROM inbox_delivery").get(),undefined);
+    assert.deepEqual(send("1"),{...messages[0],reused:true});
+    assert.throws(()=>api.enqueue(id,"1","messages","changed"),/key_conflict/);
+    api.setPolicy(id,{allowSettled:true});
+    api.close();
+    opts.deliveryPolicy = {allowSettled:false,allowSnoozed:true};
+    const next = new Sessions(store,settings,new Audit(settings.database));
+    assert.deepEqual(next.snapshot(id).deliveryPolicy,{allowSettled:true,allowSnoozed:false});
+    const normal = { ...sample({}),runs:[{id:"initial",userMessageId:run.messageId,status:"completed"}] };
+    const after = next["step"](run,normal as unknown as Parameters<Sessions["step"]>[1]);
+    assert.ok(after === null || typeof after === "number");
+    assert.equal(next.snapshot(id).state,"open");
+    assert.equal(next.snapshot(id).threadDeleted,reason==="thread_deleted");
+    if (reason==="thread_deleted") {
+      next.enqueue(id,"3","messages","never");
+      assert.equal(next["pending"](id),undefined);
+    }
+    next.close();
+  }
+});
+
+test("session policy, snooze expiry and pending approvals govern queue and steer dispatch", async t => {
+  const {api,settings,reserve} = sessionFixture(t);
+  const opts = settings.profiles.repair!.session!;
+  opts.deliveryPolicy = {allowSettled:true};
+  opts.maxMessages = 10;
+  const run = reserve("allow");
+  const {id} = run;
+  const step = (thread: object, status: string, runtimeRequests: object[] = []) => api["step"](run, {
+    thread, runs:[{id:"A",userMessageId:run.messageId,status}],runtimeRequests,turnItems:[],
+  } as unknown as Parameters<Sessions["step"]>[1]);
+  const future = { snoozedUntil: DateTime.makeUnsafe(Date.now() + 60000) };
+  for (const [thread, status, requests, mode] of [
+    [{settledOverride:"settled"},"completed",[],"start_immediately"],
+    [{snoozedUntil:DateTime.makeUnsafe(Date.now()-60000)},"running",[],"steer_active"],
+    [future,"waiting",[{status:"pending",kind:"approval"}],"queue_after_active"],
+    [future,"completed",[],"start_immediately"],
+  ] as const) {
+    if (thread === future && !requests.length) api.setPolicy(id,{allowSnoozed:true});
+    const receipt = api.enqueue(id,randomUUID(),"messages","send");
+    const command = step(thread,status,[...requests]);
+    assert.ok(command && typeof command !== "number" && command.type==="message.dispatch");
+    assert.equal(command.messageId,receipt.messageId);
+    assert.equal(command.dispatchMode.type,mode);
+    api["accepted"](id,command);
+  }
+  api.enqueue(id,"archive","finish",{});
+  assert.equal(step({archivedAt:DateTime.nowUnsafe()},"completed"),null);
+  assert.equal(api.snapshot(id).state,"failed");
+  assert.equal(api["pending"](id),undefined);
+});
+
+test("suspension survives restart, rejects queued and new input, and never cancels a delivered RPC", async t => {
+  for (const projected of [false,true]) {
+    const {api,settings,store,reserve} = sessionFixture(t);
+    Object.assign(settings.profiles.repair!.session!, {mcp:true,maxMessages:10});
+    const run = reserve("pause");
+    const {id,threadId} = run;
+    const projection = (seen?: unknown) => ({
+      thread:{},runs:[{id:"A",status:"running",userMessageId:run.messageId}],
+      runtimeRequests:[],turnItems:seen?[{type:"user_message",messageId:seen}]:[],
+    } as unknown as Parameters<Sessions["step"]>[1]);
+    const first = api.enqueue(id,"first","messages","in flight");
+    const command = api["step"](run,projection());
+    assert.ok(command && typeof command !== "number" && command.type==="message.dispatch");
+    api.enqueue(id,"second","messages","queued");
+    assert.throws(()=>api.agent(threadId,"suspend_inbound",{thread:"other"}),/invalid_control/);
+    api.agent(threadId,"suspend_inbound",{reason:"internal reason"});
+    api.agent(threadId,"suspend_inbound",{});
+    api.agent(threadId,"message","outbound still works");
+    api.close();
+    const next = new Sessions(store,settings,new Audit(settings.database));
+    const state = await next.agent(threadId,"get_inbound_status",{}) as {suspended:boolean,reason:string};
+    assert.ok(state.suspended);
+    assert.equal(state.reason,"internal reason");
+    assert.equal(next.snapshot(id).inboundSuspended,true);
+    next.enqueue(id,"third","messages","paused");
+    next.agent(threadId,"resume_inbound",{});
+    assert.equal(next.snapshot(id).inboundSuspended,false);
+    assert.equal(typeof next["step"](run,projection(projected && first.messageId)),"number");
+    assert.equal(next["pending"](id),undefined);
+    const events = (await next.page(id,0,0,new AbortController().signal)).events;
+    assert.doesNotMatch(JSON.stringify([next.snapshot(id),events]),/internal reason|in flight|queued|paused/);
+    assert.equal(events.filter(e=>e.type==="message.rejected").length,projected?2:3);
+    assert.equal(events.filter(e=>e.type==="message.dispatched").length,projected?1:0);
+    assert.ok(events.some(e=>e.data==="outbound still works"));
+    const latest = next.enqueue(id,"fourth","messages","fresh");
+    const sent = next["step"](run,projection());
+    assert.ok(sent && typeof sent!=="number" && sent.type==="message.dispatch");
+    assert.equal(sent.messageId,latest.messageId);
+    next.close();
+  }
+});
+
+test("an owner can resume an ordinary session from T3 without exposing or steering the manual turn", async t => {
+  const {api,settings,store,reserve} = sessionFixture(t);
+  Object.assign(settings.profiles.repair!.session!, {mcp:true,maxMessages:10});
+  const run = reserve("owner");
+  const {id,threadId} = run;
+  api.agent(threadId,"suspend_inbound",{});
+  api.enqueue(id,"blocked","messages","discard");
+  const startedAt = DateTime.makeUnsafe(Date.now()-2000);
+  api.agent(threadId,"resume_inbound",{});
+  const fresh = api.enqueue(id,"after","messages","new");
+  api.close();
+  const next = new Sessions(store,settings,new Audit(settings.database));
+  const owner = {id:"private",userMessageId:"manual",startedAt,status:"completed",
+    completedAt:DateTime.makeUnsafe(Date.now()+1000)};
+  const step = (manual: object, requests: object[] = [], queued: object[] = []) => next["step"](run, {
+    thread:{}, runs:[manual,...queued], runtimeRequests:requests,turnItems:[{
+      type:"assistant_message",text:"private conversation\n__SESSION__FINISHED__",
+      phase:"final_answer",runId:"private",status:"completed",streaming:false,
+    }],
+  } as unknown as Parameters<Sessions["step"]>[1]);
+  assert.equal(typeof step({...owner,status:"running",completedAt:null}),"number");
+  assert.equal(typeof step(owner,[{status:"pending"}]),"number");
+  assert.equal(typeof step(owner,[],[{id:"another",userMessageId:"foreign",status:"queued"}]),"number");
+  const command = step(owner);
+  assert.ok(command && typeof command !== "number" && command.type==="message.dispatch");
+  assert.equal(command.messageId,fresh.messageId);
+  assert.equal(command.dispatchMode.type,"start_immediately");
+  next["accepted"](id,command);
+  assert.equal(typeof step(owner),"number");
+  assert.equal(next.snapshot(id).state,"open");
+  next.enqueue(id,"later","messages","must pause");
+  assert.equal(typeof step({...owner,id:"later",startedAt:owner.completedAt}),"number");
+  assert.ok(next["pending"](id));
+  const page = await next.page(id,0,0,new AbortController().signal);
+  assert.doesNotMatch(JSON.stringify(page),/private conversation|FINISHED/);
+  next.close();
+});
+
 test("A → B → C: no extra starts, no public account details, interrupt the related live turn", async t => {
   const { turn, step, read, page, cancel, a, b, errors } = chainFixture(t);
   const before = read();
@@ -639,7 +889,7 @@ test("exhausted pool holds pending input until a linked continuation, rejects ma
     userMessageId:"limit-resume:"+row.threadId+":A:123:legacy"};
   const c = step([a,resumed]);
   assert.ok(c && typeof c!=="number" && c.type==="message.dispatch" && c.messageId===msg.messageId);
-  assert.equal(c.deliveryIntent,"auto");
+  assert.equal(c.deliveryIntent,"steer");
   assert.equal(read().agentState,"running");
 });
 test("ambiguous T3 dispatch: stable command, projection confirms receipt without another send", async t => {
@@ -831,7 +1081,28 @@ test("MCP publishes a whole album as one notification and rolls back partial cop
   assert.deepEqual(values, ["one","two"]);
 });
 
-test("attached session steers manual work, respects queue, persists and detaches without owning a turn", async t => {
+test("delivery intent survives retries, profile edits and old journals", t => {
+  const { api, store, reserve, settings } = sessionFixture(t);
+  const opts = settings.profiles.repair!.session!;
+  const row = reserve("retry");
+  const id = row.id;
+  const step = () => {
+    const c = api["step"](row, {
+      thread:{}, runs:[{id:"A",userMessageId:row.messageId,status:"starting"}], runtimeRequests:[], turnItems:[],
+    } as unknown as Parameters<Sessions["step"]>[1]);
+    assert.ok(c && typeof c !== "number" && c.type === "message.dispatch");
+    return c;
+  };
+  api.enqueue(id,"retry","messages","one");
+  const first = step();
+  assert.equal(first.deliveryIntent,"steer");
+  opts.delivery = "queue";
+  assert.deepEqual(step(),first);
+  store.db.prepare("UPDATE inbox SET mode=? WHERE messageId=?").run(JSON.stringify(first.dispatchMode),first.messageId);
+  assert.deepEqual(step(),{...first,deliveryIntent:"auto"});
+});
+
+test("attached session steers during startup and past queued work, persists and detaches without owning a turn", async t => {
   const { api, store, settings, root, key } = sessionFixture(t, true);
   const profile = settings.profiles.repair!;
   delete profile.session!.maxMessages;
@@ -867,10 +1138,10 @@ test("attached session steers manual work, respects queue, persists and detaches
         const sample = (runs: unknown[]) => step({ thread: {}, runs, runtimeRequests: [],
           turnItems: [{ type: "assistant_message", text: "__SESSION__FINISHED__", phase: "final_answer",
             runId: "manual", status: "completed" }] } as unknown as Parameters<typeof step>[0]);
-        const first = sample([manual]);
+        const first = sample([{ ...manual, status:"starting" }]);
         assert.ok(first && typeof first !== "number" && first.type === "message.dispatch");
         assert.deepEqual(first.dispatchMode, { type: "steer_active", targetRunId: "manual" });
-        assert.equal(first.deliveryIntent, "auto");
+        assert.equal(first.deliveryIntent, "steer");
         assert.match(first.text, /relay MCP/);
         assert.match(first.text, /^\[Gate trusted metadata\] .*"source":"relay".*"id":"55","role":"member"/);
         assert.equal(first.text.split(/[\r\n\u0085\u2028\u2029]/).length, 4);
@@ -878,11 +1149,29 @@ test("attached session steers manual work, respects queue, persists and detaches
         accepted(first);
         api.enqueue(id, "two", "messages", { type: "user.message",
           data: { author: { id: 42 }, text: "two" } }, {sender:{id:"42",role:"owner"}});
-        const second = sample([manual, { ...manual, id: "later", status: "queued" }]);
+        const later = { ...manual, id: "later", status: "queued" };
+        const second = sample([manual, { ...later, steerWhenReadyRunId: manual.id }]);
         assert.ok(second && typeof second !== "number" && second.type === "message.dispatch");
-        assert.equal(second.dispatchMode.type, "queue_after_active");
+        assert.equal(second.dispatchMode.type, "steer_active");
+        assert.equal(second.deliveryIntent, "steer");
         assert.match(second.text, /^\[Gate trusted metadata\] .*"role":"owner"/);
         accepted(second);
+        for (const [delivery, queue, expected] of [
+          ["steer", [later], "steer"],
+          ["steer", [{...later,queueHeld:true}], undefined],
+          ["auto", [], "auto"],
+          ["auto", [later], undefined],
+          ["queue", [], undefined],
+        ] as const) {
+          profile.session!.delivery = delivery;
+          api.enqueue(id,randomUUID(),"messages",member);
+          const next = sample([manual, ...queue]);
+          assert.ok(next && typeof next !== "number" && next.type === "message.dispatch");
+          assert.equal(next.dispatchMode.type, expected ? "steer_active" : "queue_after_active");
+          assert.equal(next.deliveryIntent, expected);
+          accepted(next);
+        }
+        profile.session!.delivery = "steer";
         for (const status of ["failed","completed","interrupted"])
           assert.equal(typeof sample([{ ...manual, status }]), "number");
         api.enqueue(id, "three", "messages", { type: "user.message",
@@ -911,6 +1200,8 @@ test("attached session steers manual work, respects queue, persists and detaches
   const next = connect("second");
   assert.notEqual(next.id, id);
   assert.throws(() => api.agent(threadId, "message", {text:"old"}, undefined, id), /binding_disconnected/);
+  for (const action of ["suspend_inbound","resume_inbound","request_attention","resolve_attention"])
+    assert.throws(() => api.agent(threadId, action, {}, undefined, id), /binding_disconnected/);
   await assert.rejects(api.agentFile(threadId, "send_file", {path:"report.txt"}, id), /binding_disconnected/);
   api.disconnect(next.id);
   store.db.prepare("UPDATE sessions SET state='open' WHERE id=?").run(next.id);

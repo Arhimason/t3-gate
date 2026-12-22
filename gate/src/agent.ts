@@ -27,6 +27,7 @@ export function instructions(
       messagesEnabled
         ? "Use the gate MCP tool send_message for public replies. Use text for chat, attachments for workspace files or rendered HTML, or data alone for custom JSON."
         : "",
+      "If the external channel is abused, use suspend_inbound. Use request_attention separately when the owner should review the thread. Keep reasons private.",
       "End each turn normally between events. Only when the session is complete call gate MCP finish with result success or failure and a public summary, then end the turn. If messages_pending, process remaining events first. Find tools via tool discovery if needed. Do not use shell commands to reply.",
     ]
       .filter(Boolean)
@@ -148,7 +149,8 @@ export async function agentRequest(
     throw Error("too_large: limit 262144 UTF-8 bytes including JSON fields. Split the reply or use attachments if enabled.");
   const action = "action" in payload ? String(payload.action) : "";
   const timeout = ["send_message"].includes(action) ? 300_000
-    : ["subscribe", "send_file", "send_html", "send_album", "get_file"].includes(action) ? 60_000 : 5000;
+    : ["subscribe", "send_file", "send_html", "send_album", "get_file",
+      "request_attention", "resolve_attention", "get_attention"].includes(action) ? 60_000 : 5000;
   const req = request({
     socketPath: path,
     method: "POST",

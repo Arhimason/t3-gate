@@ -6,6 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { Store } from "../src/store.ts";
 import { loadConfig } from "../src/config.ts";
 import { T3 } from "../src/t3.ts";
+import { controls } from "../src/controls.ts";
 import { parse } from "yaml";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -56,7 +57,9 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   const tmp = mkdtempSync(join(tmpdir(), "gate-rpc-"));
   const cwd = join(tmp, "workspace");
   const data = join(tmp, "t3");
-  const bin = resolve(process.env.T3_SOURCE ?? process.env.T3_CLIENT_SOURCE ?? "../../t3code", "apps/server/src/bin.ts");
+  const server = resolve(process.env.T3_SOURCE ?? process.env.T3_CLIENT_SOURCE ?? "../../t3code", "apps/server");
+  const t3Executable = process.env.T3_TEST_BINARY ? resolve(process.env.T3_TEST_BINARY) : process.execPath;
+  const t3Args = process.env.T3_TEST_BINARY ? [] : [join(server, "src/bin.ts")];
   const env = {
     PATH: process.env.PATH,
     HOME: join(tmp, "home"),
@@ -65,9 +68,21 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
     T3CODE_LOG_WS_EVENTS: "false",
   };
   let t3: ChildProcess | undefined, gate: ChildProcess | undefined;
+  let verified = false;
   t.after(async () => {
     await stop(gate);
     await stop(t3);
+    if (!verified) {
+      try {
+        const folder = join(tmp, "state/gate-events");
+        for (const name of readdirSync(folder)) {
+          for (const line of readFileSync(join(folder,name),"utf8").trim().split("\n").slice(-24)) {
+            const {event,id,reason,issue} = JSON.parse(line);
+            t.diagnostic([event,id,reason,issue].filter(Boolean).join(" "));
+          }
+        }
+      } catch { /* Gate may not have started yet. */ }
+    }
     rmSync(tmp, { recursive: true, force: true });
   });
   const decisions: string[] = [];
@@ -109,6 +124,14 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
     JSON.stringify({
       defaultModelSelection: { instanceId: "devReplay", model: "multi-turn" },
       defaultRuntimeMode: "approval-required",
+      // Release servers don't ship the development Replay script. Register
+      // the same local ACP fixture inside this test's temporary home.
+      ...((process.env.T3_TEST_BINARY || pool) && { providerInstances: {
+        devReplay: { driver: "acpRegistry", displayName: "Replay (test)",
+          config: { source: "local", commandPath: process.execPath,
+            commandArgs: [join(server, "scripts/dev-replay-agent.ts")],
+            customModels: ["multi-turn", "showcase"] } },
+      } }),
       // Disabled fixture in the test's private T3 home. Replay never spawns it.
       mcpServers: {
         relay: {
@@ -138,8 +161,8 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
     execFileSync(process.execPath, args, { cwd: tmp, env, encoding: "utf8", timeout: 35000 });
   async function startT3() {
     t3 = spawn(
-      process.execPath,
-      [bin, "start", "--no-browser", "--host", "127.0.0.1", "--port", String(port), cwd],
+      t3Executable,
+      [...t3Args, "start", "--no-browser", "--host", "127.0.0.1", "--port", String(port), cwd],
       { cwd: tmp, env, stdio: "ignore" },
     );
     await eventually("T3 server startup", async () => {
@@ -151,8 +174,8 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
     });
   }
   function issue() {
-    const token = cli([
-      bin,
+    const token = execFileSync(t3Executable, [
+      ...t3Args,
       "auth",
       "session",
       "issue",
@@ -163,7 +186,7 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
       "orchestration:read",
       "--scope",
       "orchestration:operate",
-    ]).trim();
+    ], { cwd: tmp, env, encoding: "utf8", timeout: 35000 }).trim();
     writeFileSync(join(tmp, "session"), token, { mode: 0o600 });
   }
   await startT3();
@@ -181,6 +204,7 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
         autoSettle: true, workspace: cwd, prompt: "MCP test", mode: "session", session: { mcp: true },
       },
       simple: { autoSettle: true, workspace: cwd, prompt: "Run the first test" },
+      review: { autoSettle: true, attentionMcp: true, workspace: cwd, prompt: "Review a repair" },
       approve: {
         autoSettle: true,
         workspace: cwd,
@@ -190,7 +214,7 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
         concurrency: { key: "exclusive", onConflict: "reuse" },
       },
     },
-    grants: { tester: { keyFile: "grant", profiles: ["simple", "approve", "chat", "bridge"] } },
+    grants: { tester: { keyFile: "grant", profiles: ["simple", "review", "approve", "chat", "bridge"] } },
   };
   const write = () => writeFileSync(join(tmp, "config.yaml"), JSON.stringify(config));
   write();
@@ -245,17 +269,19 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   const bridges = [];
   const protectedRuns = new Map<string, string>();
   try {
-    for (const phase of ["before", "after", ...(pool ? [] : ["pinned", "continued"])]) {
+    for (const phase of ["before", "after", ...(pool ? [] : ["pinned", "continued", "attention"])]) {
       const signal = AbortSignal.timeout(30000);
+      const profile = phase === "attention" ? "review" : "simple";
+      const launch = settings.profiles[profile]!;
       const { cmd, env, root } = await transport.prepare(
-        simple,
+        launch,
         { title: phase, prompt: phase },
         undefined,
         signal,
       );
       const { run } = journal.reserve(
-        { grant, key: phase, profile: "simple", fingerprint: phase },
-        simple,
+        { grant, key: phase, profile, fingerprint: phase },
+        launch,
         null,
         env,
         root,
@@ -266,14 +292,14 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
       else {
         await transport.follow(
           run,
-          () => journal.sending(run.id),
+          continuation => { if (!continuation) journal.sending(run.id); },
           (obs) => {
-            if ((phase === "pinned" || phase === "continued") && obs.status === "completed")
+            if (["pinned", "continued", "attention"].includes(phase) && obs.status === "completed")
               journal.record(run.id, obs);
           },
           signal,
         );
-        if (phase === "pinned" || phase === "continued") {
+        if (["pinned", "continued", "attention"].includes(phase)) {
           // T3 has completed the run and Gate has saved it. Change the thread
           // before the next Gate process picks up the pending settlement.
           protectedRuns.set(run.id,run.threadId);
@@ -282,6 +308,10 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
             if (sent) return null;
             const commandId=CommandId.make(randomUUID());
             const threadId=p.thread.id;
+            if (phase === "attention") {
+              assert.equal(p.thread.toolOverrides?.mcpServers?.gate, true);
+              return { type:"thread.tag.set", threadId, commandId, tag:"gate:attention", tagged:true };
+            }
             if (phase === "pinned") return { type:"thread.pin", threadId, commandId };
             return { type:"message.dispatch", threadId, commandId,
               messageId: MessageId.make(randomUUID()), text:"manual follow-up",
@@ -369,6 +399,52 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   }
   if (pool) assert.equal(decisions.length, recovered.length + bridges.length);
   t.diagnostic("Direct and legacy Gate MCP launches resumed once after thread creation");
+  if (!pool) {
+    const run = bridges[0]!;
+    const url = origin + "/v1/sessions/" + run.id;
+    const auth = { Authorization: "Bearer " + settings.sessionToken(grant.id,"bridge",run.id) };
+    const change = async (type: "thread.snooze" | "thread.unsnooze" | "thread.archive" | "thread.unarchive" | "thread.delete") => {
+      let sent = false;
+      try {
+        await transport.interact(run,AbortSignal.timeout(15000),p=>{
+          if (sent) return null;
+          const target = { commandId: CommandId.make(randomUUID()), threadId: p.thread.id };
+          if (type === "thread.snooze") return { ...target,type,snoozedUntil:new Date(Date.now()+60000).toISOString() };
+          if (type === "thread.unsnooze") return { ...target,type,reason:"user" };
+          return { ...target,type };
+        }, () => { sent=true; });
+      } catch (err) {
+        if (type !== "thread.delete" || !sent || !(err instanceof Error) || err.message !== "thread_deleted")
+          throw err;
+      }
+      assert.ok(sent);
+    };
+    const events = async () => (await (await fetch(url + "/events", {headers:auth})).json()).events;
+    const refused = async (reason: string) => {
+      const response = await fetch(url+"/messages", {method:"POST", body:JSON.stringify("keep private"),
+        headers:{ ...headers, ...auth, "Idempotency-Key":reason }});
+      assert.equal(response.status,202);
+      const receipt = await response.json();
+      const rejection = await eventually(reason,async () => (await events()).find((e:any) =>
+        e.type === "message.rejected" && e.data.messageId === receipt.messageId),15000);
+      assert.deepEqual(rejection.data,{messageId:receipt.messageId,reason,retryable:false});
+      assert.ok(!(await events()).some((e:any) => e.type === "message.dispatched"));
+    };
+    await change("thread.snooze");
+    await refused("thread_snoozed");
+    await change("thread.unsnooze");
+    await change("thread.archive");
+    await refused("thread_archived");
+    await change("thread.unarchive");
+    await transport.interact(run,AbortSignal.timeout(15000),p=>{
+      assert.equal(p.runs.length,1);
+      return null;
+    },()=>assert.fail());
+    await change("thread.delete");
+    await refused("thread_deleted");
+    assert.equal((await (await fetch(url,{headers:auth})).json()).threadDeleted,true);
+    t.diagnostic("Snoozed, archived and deleted T3 threads produced final receipts without a new run");
+  }
   const sessionPath = join(tmp, "session");
   const valid = readFileSync(sessionPath);
   writeFileSync(sessionPath, "invalidated");
@@ -398,11 +474,40 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
       const records=readdirSync(folder).flatMap(file =>
         readFileSync(join(folder,file),"utf8").trim().split("\n").map(line=>JSON.parse(line)));
       return records.find(r=>r.id===id && r.event==="settle.skipped" &&
-        ["protected","different_run"].includes(r.reason));
+        ["protected","different_run","attention_required"].includes(r.reason));
     },12000);
     assert.equal(await settled(threadId),false);
   }
-  if (protectedRuns.size) t.diagnostic("Recovered settlement left pinned and manually continued threads active");
+  if (!pool) {
+    const repair = recovered.find(run => run.profile === "review")!;
+    const attention = (name: string, args = {}) => {
+      const input = [
+        {id:1, method:"tools/list"},
+        {id:2, method:"tools/call", params:{ name, arguments:args }},
+      ].map(frame => JSON.stringify({jsonrpc:"2.0", ...frame})).join("\n") + "\n";
+      const [list, call] = execFileSync(process.execPath, ["gate.mjs","mcp",join(tmp,"state/gate-agent.sock")],
+        { cwd:tmp,env:{...env,T3CODE_THREAD_ID:repair.threadId},encoding:"utf8",timeout:20000,input })
+        .trim().split("\n").map(line=>JSON.parse(line).result);
+      assert.deepEqual(list.tools.map((t:any)=>t.name).sort(),["get_attention","request_attention","resolve_attention"]);
+      assert.ok(!call.isError, JSON.stringify(call));
+      return JSON.parse(call.content[0].text);
+    };
+    assert.equal(attention("get_attention").requested,true);
+    assert.equal(attention("resolve_attention").requested,false);
+    assert.equal(attention("request_attention",{reason:"private repair review"}).requested,true);
+    let sent = false;
+    await transport.interact(repair,AbortSignal.timeout(15000),p=>{
+      assert.ok(p.thread.tags?.includes("gate:attention"));
+      assert.equal(p.thread.autoSettleDisabledAt ?? null,null);
+      if (sent) return null;
+      return {type:"thread.settle",threadId:p.thread.id,commandId:CommandId.make(randomUUID())};
+    },()=>{sent=true});
+    assert.equal(await settled(repair.threadId),true);
+    assert.equal(attention("get_attention").reason,"private repair review");
+    assert.equal(attention("resolve_attention").requested,false);
+    assert.equal(await settled(repair.threadId),true);
+    t.diagnostic("Spawn MCP and native tags protected the repair from Gate auto-settle while allowing manual settle");
+  }
   const first = await post("simple", "one");
   assert(first.startedAt && first.threadId, JSON.stringify(first));
   await status(first.id, "completed");
@@ -433,10 +538,10 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   const [channel] = await groups();
   const groupUrl = origin + "/v1/sessions/" + group.id;
   const groupHeaders = { ...headers, Authorization: "Bearer " + channel.token, "Idempotency-Key": "relay" };
-  const relayMcp = () => {
+  const relayMcp = (name = "send_message", args: object = {text:"group response",replyTo:15}) => {
     const input = [
       {id:1,method:"initialize"},{id:2,method:"tools/list"},
-      {id:3,method:"tools/call",params:{name:"send_message",arguments:{text:"group response",replyTo:15}}},
+      {id:3,method:"tools/call",params:{name,arguments:args}},
     ].map(frame => JSON.stringify({jsonrpc:"2.0", ...frame})).join("\n")+"\n";
     return execFileSync(process.execPath,["--input-type=module","-e",`
       import {serveMcp,z} from "./gate.mjs";
@@ -452,12 +557,12 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   assert.equal((await groups())[0].id, group.id);
   const intro = relayMcp();
   assert.equal(intro[0].serverInfo.name, "relay");
-  assert.deepEqual(intro[1].tools.map((t:any) => t.name), ["send_message"]);
+  assert.deepEqual(intro[1].tools.map((t:any) => t.name), ["send_message", ...Object.keys(controls)]);
   assert.equal(intro[2].isError, undefined);
   const groupEvents = async () => (await (await fetch(groupUrl+"/events",{headers:groupHeaders})).json()).events;
   assert.deepEqual((await groupEvents()).filter((e:any) => e.type === "message").map((e:any) => e.data),
     [{text:"group response",replyTo:15}]);
-  const adapterPayload = JSON.stringify({ metadata:{sender:{id:"34",role:"owner"}}, data:{text:"hello"} });
+  const adapterPayload = JSON.stringify({ metadata:{sender:{id:"34",role:"owner"},messageId:"15"}, data:{text:"hello"} });
   const deliver = (auth: string, path = "/adapter-messages") => fetch(groupUrl + path, {
     method: "POST", headers: { ...groupHeaders, Authorization: auth }, body: adapterPayload,
   });
@@ -465,8 +570,42 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   assert.equal((await deliver(headers.Authorization)).status, 202);
   assert.equal((await deliver(headers.Authorization)).status, 200);
   assert.equal((await deliver(groupHeaders.Authorization, "/messages")).status, 409);
+  const rejected = await eventually("settled binding refused",async () =>
+    (await groupEvents()).find((e:any)=>e.type==="message.rejected"),12000);
+  assert.equal(rejected.data.reason,"thread_settled");
+  assert.equal(rejected.data.sourceMessageId,"15");
+  assert.equal(await settled(first.threadId),true);
+  const control = (name: keyof typeof controls, args: object = {}) => {
+    const call = relayMcp(name,args)[2];
+    assert.ok(!call.isError,JSON.stringify(call));
+    return JSON.parse(call.content[0].text);
+  };
+  assert.ok(control("suspend_inbound",{reason:"private suspension"}).suspended);
+  assert.ok(control("request_attention",{reason:"private concern"}).requested);
+  await assert.rejects(bindingAdmin({action:"policy",id:group.id,account:"other",deliveryPolicy:{allowSettled:true}}),
+    /binding_not_found/);
+  const policy = await bindingAdmin({action:"policy",id:group.id,deliveryPolicy:{allowSettled:true}});
+  assert.deepEqual(policy.deliveryPolicy,{allowSettled:true,allowSnoozed:false});
+  await stop(gate, true);
+  await startGate();
+  assert.equal((await bindingAdmin({action:"list"}))[0].deliveryPolicy.allowSettled,true);
+  assert.equal((await deliver(headers.Authorization)).status,200);
+  assert.equal(control("get_inbound_status").reason,"private suspension");
+  groupHeaders["Idempotency-Key"]="paused";
+  assert.equal((await deliver(headers.Authorization)).status,202);
+  assert.equal((await groupEvents()).at(-1).data.reason,"inbound_suspended");
+  assert.equal(control("resume_inbound").suspended,false);
+  assert.equal(control("get_attention").reason,"private concern");
+  assert.equal(control("resolve_attention").requested,false);
+  assert.doesNotMatch(JSON.stringify(await groupEvents()),/private suspension|private concern/);
+  assert.equal(await settled(first.threadId),true);
+  groupHeaders["Idempotency-Key"]="after-policy";
+  assert.equal((await deliver(headers.Authorization)).status,202);
   await eventually("adapter message to existing T3 thread",async () =>
     (await groupEvents()).find((e:any)=>e.type==="message.dispatched"),12000);
+  const delivered = (await groupEvents()).filter((e:any)=>e.type==="message.dispatched");
+  assert.equal(delivered.length,1);
+  assert.notEqual(delivered[0].data.messageId,rejected.data.messageId);
   await bindingAdmin({action:"disconnect",id:group.id});
   assert.deepEqual(await groups(),[]);
   assert.equal(relayMcp()[2].isError,true);
@@ -518,7 +657,8 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
       { cwd: tmp, env: { ...env, T3CODE_THREAD_ID: thread }, encoding: "utf8", timeout: 15000, input }
     ).trim().split("\n").map(line => JSON.parse(line));
     assert.equal(lines.length, 3);
-    assert.deepEqual(lines[1].result.tools.map((t: any) => t.name), ["send_message", "finish"]);
+    assert.deepEqual(lines[1].result.tools.map((t: any) => t.name),
+      ["send_message", "finish", ...(thread === "unknown" ? [] : Object.keys(controls))]);
     return lines[2];
   };
   const beforeMcp = (await sessionGet()).lastSeq;
@@ -740,7 +880,7 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   try {
     assert.deepEqual(
       recovered.map((r) => db.prepare("SELECT attempts FROM runs WHERE id=?").get(r.id)!.attempts),
-      pool ? [2, 1] : [2, 1, 1, 1],
+      pool ? [2, 1] : [2, 1, 1, 1, 1],
     );
     const rows = db.prepare("SELECT * FROM runs WHERE profile='forge-repair'").all();
     assert.equal(rows.length, 1);
@@ -776,7 +916,9 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   );
   // An isolated real T3 server with Replay on the same database throughout.
   // The old binary is optional and is never installed on the live host.
-  writeFileSync(join(tmp,"config.yaml"), JSON.stringify({...config, listen:forge.listen}));
+  const compatible = structuredClone(config);
+  Reflect.deleteProperty(compatible.profiles.review,"attentionMcp");
+  writeFileSync(join(tmp,"config.yaml"), JSON.stringify({...compatible, listen:forge.listen}));
   const credentials = {
     ca:readFileSync(join(tmp,"gate.pem")),cert:readFileSync(join(tmp,"client.pem")),
     key:readFileSync(join(tmp,"client.key")),
@@ -849,4 +991,5 @@ test("standalone Gate against an isolated T3 Server", { timeout: 240000 }, async
   await eventually("cancel after upgrade",async()=> (await resume.call("snapshot")).state==="cancelled" || undefined);
   resume.ws.close();
   t.diagnostic("WSS, real Replay follow-up, restart and durable deduplication verified");
+  verified = true;
 });

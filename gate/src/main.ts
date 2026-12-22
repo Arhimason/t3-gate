@@ -62,7 +62,7 @@ async function main() {
   try {
     if (config.adminSocket === socketPath(config.database))
       throw Error("Admin and agent sockets must be separate");
-    if (Object.values(config.profiles).some((p) => p.mode === "session"))
+    if (Object.values(config.profiles).some((p) => p.mode === "session" || p.attentionMcp))
       agent = await listenAgent(socketPath(config.database), gate.sessions);
     if (config.adminSocket)
       admin = await listenAdmin(config.adminSocket, config, gate);

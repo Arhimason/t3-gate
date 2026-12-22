@@ -4,6 +4,7 @@ import { publicInput, rawMessage } from "./outgoing.ts";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import { agentRequest } from "./agent.ts";
+import { attentionTools, controls } from "./controls.ts";
 
 const definitions = {
   send_message: {
@@ -52,6 +53,7 @@ export async function serveMcp(path: string, adapter?: Adapter) {
       send_message: adapter.tools.send_message ?? { ...send_message, input: publicInput(false, true, true) },
       get_file,
     } : definitions),
+    ...controls,
   };
   // Compatibility for old prompts and cached clients. Never list aliases.
   const legacy: Record<string, Tool> = {
@@ -103,7 +105,8 @@ export async function serveMcp(path: string, adapter?: Adapter) {
                   : versions.at(-1),
               capabilities: { tools: {} },
               serverInfo: { name: adapter?.name ?? "gate", version: "1.0.0" },
-              ...(adapter && { instructions: adapter.instructions }),
+              ...(adapter && { instructions: adapter.instructions +
+                " If the channel is abused, use suspend_inbound. Use request_attention separately when the owner should review the thread. Keep reasons private." }),
             },
           });
           break;
@@ -112,9 +115,14 @@ export async function serveMcp(path: string, adapter?: Adapter) {
           send({ result: {} });
           break;
         case "tools/list": {
-          const files = await call({ action: "file_tools" })
+          const scope = await call({ action: "control_tools" }).then(raw => JSON.parse(raw)).catch(() => null);
+          // Keep the original file capability probe for older Gate installations.
+          const files = scope ? scope.files && scope : await call({ action: "file_tools" })
             .then(raw => JSON.parse(raw)).catch(() => null);
           const tools = Object.keys(handlers).filter(name => {
+            if (scope?.attentionOnly) return Object.hasOwn(attentionTools, name);
+            if (Object.hasOwn(controls, name)) return !!scope;
+            if (name === "send_message") return scope?.send !== false;
             return name !== "get_file" || !!files;
           }).map(name => {
             const tool = handlers[name]!;
