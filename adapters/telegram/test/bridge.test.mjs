@@ -393,9 +393,9 @@ test("file roundtrip through real Gate HTTP, stdio MCP, restart and multipart Te
   writeFileSync(join(dir, "b.mp4"), "b");
   const long = "я".repeat(9000);
   const calls = [
-    ["get_file", { id: incoming.id }], ["message", { data: { text: long, replyTo: 3 } }],
-    ["send_file", { path: "result.pdf", filename: "Отчёт.pdf", caption: "Отчёт" }],
-    ["send_album", { files: [{ path: "a.png" }, { path: "b.mp4", caption: "clip" }], replyTo: 3 }],
+    ["get_file", { id: incoming.id }], ["send_message", { text: long, replyTo: 3 }],
+    ["send_message", { attachments: [{ path: "result.pdf", filename: "Отчёт.pdf", caption: "Отчёт" }] }],
+    ["send_message", { attachments: [{ path: "a.png" }, { path: "b.mp4", caption: "clip" }], replyTo: 3 }],
     ["finish", { result: "success", summary: "готово" }],
   ];
   const frames = [{ method: "tools/list" }, ...calls.map(([name, args]) =>
@@ -406,7 +406,10 @@ test("file roundtrip through real Gate HTTP, stdio MCP, restart and multipart Te
   for await (const data of proc.stdout) out += data;
   const replies = out.trim().split("\n").map(line => JSON.parse(line).result);
   assert.equal(replies.length, 6);
-  assert.equal(replies[0].tools.length, 5);
+  assert.deepEqual(replies[0].tools.map(t => t.name).sort(), [
+    "finish","get_attention","get_file","get_inbound_status","request_attention",
+    "resolve_attention","resume_inbound","send_message","suspend_inbound",
+  ]);
   for (const reply of replies) assert.ok(!reply.isError, JSON.stringify(reply));
   assert.deepEqual(readFileSync(JSON.parse(replies[1].content[0].text).path), payload);
   f.sessions.step(run, projection);

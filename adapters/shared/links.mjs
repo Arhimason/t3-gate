@@ -38,7 +38,7 @@ export function resolveLinks(bot, owner, rows) {
     const find = db.prepare("SELECT chat,title,mode FROM links WHERE route=? AND bot=? AND owner=?");
     return rows.map(row => {
       const link = find.get(row.route, bot, owner);
-      if (!link) throw Error("Missing Telegram route. Check state/links.sqlite before reconnecting.");
+      if (!link) throw Error("Missing adapter route. Check state/links.sqlite before reconnecting.");
       return { ...row, ...link };
     });
   });
@@ -46,5 +46,5 @@ export function resolveLinks(bot, owner, rows) {
 
 export function setMode(route, mode) {
   const result = withLinks(db => db.prepare("UPDATE links SET mode=? WHERE route=?").run(mode, route));
-  if (result.changes !== 1) throw Error("Missing Telegram route");
+  if (result.changes !== 1) throw Error("Missing adapter route");
 }

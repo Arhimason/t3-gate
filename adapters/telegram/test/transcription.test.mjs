@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { client } from "../src/api.mjs";
 import { Bridge } from "../src/bridge.mjs";
-import { transcriber } from "../src/transcription.mjs";
+import { transcriber } from "../../shared/transcription.mjs";
 
 const bot = { id: 11, username: "test_bot" };
 const routes = [{ chat: 42, users: [42] }];
@@ -62,9 +62,9 @@ test("speech is optional, private by default, limited to Telegram notes and 20 m
   assert.throws(() => transcriber({...config,baseUrl:"https://user@example.invalid"}));
   const recognize = transcriber(config);
   for (const kind of ["audio","video","document","animation"])
-    assert.equal(await recognize("missing",{kind},42),undefined);
-  assert.equal(await recognize("missing",{kind:"voice"},-10),undefined);
-  assert.equal(await recognize("missing",{kind:"video_note",duration:1201},42),null);
+    assert.equal(await recognize("missing",{kind},false),undefined);
+  assert.equal(await recognize("missing",{kind:"voice"},true),undefined);
+  assert.equal(await recognize("missing",{kind:"video_note",duration:1201},false),null);
 });
 
 test("voice and round video upload unchanged, STT receives only audio, failures preserve attachments", {

@@ -1,6 +1,6 @@
 import { help, trigger, verifyGroup, welcome } from "./groups.mjs";
 import { incoming } from "./media.mjs";
-import { Typing } from "./typing.mjs";
+import { Typing } from "../../shared/typing.mjs";
 import { Delivery, isTerminal } from "./delivery.mjs";
 import { ApiError, permanent } from "./errors.mjs";
 import { openStore, ref, remember } from "./store.mjs";
@@ -345,7 +345,9 @@ export class Bridge {
       return false;
     }
     s.typing.observe(events);
-    void s.typing.refresh(this.api, s);
+    void s.typing.refresh(() => this.api.telegram("sendChatAction", {
+      chat_id: s.chat, ...(s.topic ? { message_thread_id: s.topic } : {}), action: "typing",
+    }));
     for (const event of events) {
       if (paused()) return false;
       if (event.seq <= s.seq) continue;

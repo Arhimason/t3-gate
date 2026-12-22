@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { migrate } from "../migrate.mjs";
-import { accountKey, destinationKey } from "../src/links.mjs";
+import { accountKey, destinationKey } from "../../shared/links.mjs";
 
 test("upgrade is atomic and the adapter MCP can use a migrated session", {
   skip: !process.env.TEST_GATE, timeout: 15000,
@@ -64,7 +64,10 @@ test("upgrade is atomic and the adapter MCP can use a migrated session", {
   ].map(m => JSON.stringify({ jsonrpc: "2.0", ...m })).join("\n") + "\n");
   assert.equal((await closed)[0], 0);
   const [list, info, reply] = output.trim().split("\n").map(line => JSON.parse(line).result);
-  assert.deepEqual(list.tools.map(tool => tool.name).sort(), ["get_chat_info", "send_message"]);
+  assert.deepEqual(list.tools.map(tool => tool.name).sort(), [
+    "get_attention","get_chat_info","get_inbound_status","request_attention",
+    "resolve_attention","resume_inbound","send_message","suspend_inbound",
+  ]);
   assert.deepEqual(JSON.parse(info.content[0].text), {
     title: "Private", mode: "mention", access: "group-members", files: false,
   });

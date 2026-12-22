@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
-import { accountKey, createLinks, destinationKey } from "./src/links.mjs";
+import { accountKey, createLinks, destinationKey } from "../shared/links.mjs";
 
 export function migrate(db, links, createBindingTable, oldSignature, signature) {
   db.prepare("ATTACH DATABASE ? AS adapter").run(links);

@@ -111,9 +111,9 @@ export function transcriber(options) {
   if (options.enabled !== true || !["private", "all"].includes(options.scope ?? "private"))
     throw Error("Invalid transcription settings");
   const cfg = profile(options);
-  return async (input, meta, chat) => {
+  return async (input, meta, shared) => {
     if (!["voice", "video_note"].includes(meta?.kind) ||
-        (options.scope !== "all" && chat < 0)) return;
+        (options.scope !== "all" && shared)) return;
     if (meta.duration > limitSeconds) return null;
     const file = input + ".flac";
     try {

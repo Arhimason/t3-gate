@@ -1,4 +1,5 @@
-import { accountKey, prepareLink, resolveLinks } from "./links.mjs";
+import { accountKey, prepareLink, resolveLinks } from "../../shared/links.mjs";
+import { policyFlags, policyOptions, policyText, policyUsage, showPolicy } from "../../shared/policy.mjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, mkdirSync } from "node:fs";
@@ -9,13 +10,15 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { client } from "./api.mjs";
+import { ApiError } from "./errors.mjs";
 import { verifyGroup } from "./groups.mjs";
 
 const usage = `t3-tg [--config config.json] COMMAND
   account
   threads [query]
-  share [thread-id] [--title name] [--mode all|mention]
-  attach thread-id --chat=-100… [--mode all|mention]
+  share [thread-id] [--title name] [--mode all|mention] ${policyUsage}
+  attach thread-id --chat=-100… [--mode all|mention] ${policyUsage}
+  policy thread-id ${policyUsage}
   list | info thread-id | disconnect thread-id | doctor [thread-id]`;
 
 function adminClient(config, bot) {
@@ -30,7 +33,8 @@ function adminClient(config, bot) {
     const response = once(req, "response");
     const account = accountKey(bot, config.ownerId);
     const fields = action === "attach"
-      ? { threadId: params.threadId, ...prepareLink(bot, config.ownerId, params) } : params;
+      ? { threadId: params.threadId, deliveryPolicy: params.deliveryPolicy,
+        ...prepareLink(bot, config.ownerId, params) } : params;
     req.end(JSON.stringify({ action, profile: config.gate.profile, server: "telegram", account, ...fields }));
     const [res] = await response;
     let raw = "";
@@ -91,7 +95,7 @@ const search = (rows, q) => rows.filter(t =>
 
 function show(binding) {
   console.log(clean(binding.threadId), "·", clean(binding.title), "·", binding.chat,
-    "· group-members ·", binding.mode, "·", binding.ready ? "MCP подключён" : "ожидает MCP");
+    "· group-members ·", binding.mode, "·", binding.ready ? "MCP подключён" : "ожидает MCP", policyText(binding));
 }
 
 async function checkBot(api, id) {
@@ -114,7 +118,8 @@ export async function share({ admin, api, config, botId, create = provision }, t
   const chat = options.chat ?? await create(config.ownerId, bot, threadId, title);
   if (config.routes.some(r => r.chat === chat)) throw Error("Remove the static route for this group first");
   const info = await verifyGroup(api, bot, config.ownerId, chat);
-  const group = await admin("attach", { threadId, chat, title: info.title, mode: options.mode });
+  const group = await admin("attach", { threadId, chat, title: info.title, mode: options.mode,
+    deliveryPolicy: options.deliveryPolicy });
   if (!options.chat) await create(config.ownerId, bot, threadId, title, chat)
     .catch(() => console.warn("Connected. Check the pending marker in t3-tg-state."));
   return group;
@@ -128,14 +133,15 @@ export async function main(argv) {
       return [v];
     }),
     allowPositionals: true,
-    options: { config: {type:"string"}, title: {type:"string"}, chat: {type:"string"},
+    options: { ...policyFlags, config: {type:"string"}, title: {type:"string"}, chat: {type:"string"},
       mode: {type:"string",default:"all"}, help: {type:"boolean",short:"h"} },
   });
   if (!command || values.help) return console.log(usage);
-  if (!["account","doctor","list","threads","share","attach","info","disconnect"].includes(command) ||
+  if (!["account","doctor","list","threads","share","attach","info","policy","disconnect"].includes(command) ||
       !["all","mention"].includes(values.mode) || rest.length ||
       (!!values.chat !== (command === "attach")) || (values.title && command !== "share") ||
-      (["attach","info","disconnect"].includes(command) && !arg)) throw Error(usage);
+      (["attach","info","policy","disconnect"].includes(command) && !arg)) throw Error(usage);
+  const deliveryPolicy = policyOptions(command, values);
   const chat = values.chat ? Number(values.chat) : undefined;
   if (values.chat && (!Number.isSafeInteger(chat) || !/^-\d+$/.test(values.chat) || !chat)) throw Error("Invalid group ID");
   const path = resolve(values.config ?? process.env.T3_TG_CONFIG ?? "config.json");
@@ -153,11 +159,12 @@ export async function main(argv) {
   const id = Number(readFileSync(config.botTokenFile,"utf8").split(":")[0]);
   const admin = adminClient(config, id);
   if (command === "threads") return showThreads(search(await admin("threads"), arg ?? ""));
-  if (["list","info","disconnect"].includes(command)) {
+  if (["list","info","policy","disconnect"].includes(command)) {
     const list = await admin("list");
     if (command === "list") return list.forEach(show);
     const group = list.find(g => g.threadId === arg);
     if (!group) throw Error("Thread is not connected");
+    if (command === "policy") return showPolicy(admin, group, deliveryPolicy);
     if (command === "info") return show(group);
     await admin("disconnect", { id: group.id });
     return console.log("Группа отключена. Тред сохранён.");
@@ -166,8 +173,18 @@ export async function main(argv) {
     const bot = await checkBot(api, id);
     const groups = await api.groups(bot.id);
     const threads = await admin("threads");
-    for (const group of groups) await verifyGroup(api, bot, config.ownerId, group.chat);
+    let failed = 0;
+    for (const group of groups) {
+      try { await verifyGroup(api, bot, config.ownerId, group.chat); }
+      catch (error) {
+        failed++;
+        const reason = error instanceof ApiError && error.code === "chat_not_found"
+          ? "Telegram не находит группу (chat_not_found)" : error.message;
+        console.error("Группа", group.chat, "·", reason);
+      }
+    }
     if (arg) await admin("check", { threadId: arg });
+    if (failed) throw Error("Доступны " + (groups.length - failed) + " из " + groups.length + " групп.");
     return console.log("@" + bot.username, "· тредов", threads.length, "· групп", groups.length);
   }
   const threadId = arg ?? await choose(await admin("threads"));
@@ -177,6 +194,6 @@ export async function main(argv) {
   const lock = new DatabaseSync("state/provision.sqlite");
   try {
     lock.exec("BEGIN EXCLUSIVE");
-    show(await share({ admin, api, config, botId: id }, threadId, { chat, title: values.title, mode: values.mode }));
+    show(await share({ admin, api, config, botId: id }, threadId, { chat, title: values.title, mode: values.mode, deliveryPolicy }));
   } finally { lock.close(); }
 }
