@@ -45,3 +45,6 @@ config.*.yaml
 !config.example.json
 !config.example.yaml
 *.bak
+
+# Private conversation exports
+.codex-history/
