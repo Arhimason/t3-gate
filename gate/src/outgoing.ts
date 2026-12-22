@@ -1,3 +1,4 @@
+import { publication } from "./publisher.ts";
 import { basename } from "node:path";
 import { z } from "zod";
 import { fileInfo, sendFile, workspaceFile } from "./artifacts.ts";
@@ -9,9 +10,13 @@ const rendered = sendHtml.omit({ replyTo: true, format: true }).extend({
   render: (gifEnabled ? z.enum(["png", "gif"]) : z.literal("png"))
     .describe("Render self-contained workspace HTML locally before sending. Inline assets only."),
 });
-const attachment = z.union([file, rendered]);
-function allowed(html: boolean) {
-  return html ? fields.attachments : z.array(file).min(1).max(10).optional();
+const link = z.strictObject({ path:file.shape.path, caption:file.shape.caption, publish:publication });
+const preview = rendered.extend({ publish:publication });
+const attachment = z.union([file, rendered, link, preview]);
+function allowed(html:boolean,publish:boolean) {
+  if (publish && html) return fields.attachments;
+  const item = publish ? z.union([file,link]) : html ? z.union([file,rendered]) : file;
+  return z.array(item).min(1).max(10).optional();
 }
 const fields = {
   text: z.string().min(1).refine(s => !!s.trim()).optional(),
@@ -28,18 +33,18 @@ export type Message = z.infer<typeof message>;
 
 const priority = z.enum(["normal", "urgent"]).optional()
   .describe("Default normal. Use urgent only when delay would matter.");
-export function ownerInput(html: boolean) {
+export function ownerInput(html: boolean, publish = false) {
   return z.strictObject({ ...fields, priority,
-    attachments: allowed(html),
+    attachments: allowed(html,publish),
   }).refine(valid);
 }
 
 // Only the generic Gate client also accepts a standalone application JSON value.
 export const rawMessage = z.strictObject({ data: z.unknown().nonoptional() });
-export function publicInput(generic: boolean, files: boolean, html: boolean) {
+export function publicInput(generic: boolean, files: boolean, html: boolean, publish = false) {
   return z.strictObject({
     ...fields, replyTo: sendFile.shape.replyTo,
-    attachments: allowed(html),
+    attachments: allowed(html,publish),
     ...(generic && { data: z.unknown().optional().describe("Custom public JSON event, use alone.") }),
   }).omit(files ? {} : { attachments: true }).refine(m =>
     "data" in m ? Object.keys(m).length === 1 : valid(m));
@@ -47,6 +52,7 @@ export function publicInput(generic: boolean, files: boolean, html: boolean) {
 
 export function prepareFiles(root: string, items: NonNullable<Message["attachments"]>, signal: AbortSignal) {
   return items.map(item => {
+    if ("publish" in item) throw new Problem(403,"publication_disabled");
     const name = basename(item.path);
     if ([".", "..", ""].includes(name)) throw new Problem(422, "invalid_file_path");
     if ("render" in item) {

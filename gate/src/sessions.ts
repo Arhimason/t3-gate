@@ -3,6 +3,7 @@ import { htmlAvailable, sendHtml } from "./html.ts";
 import { ThreadBindings, eventText, type Metadata } from "./bindings.ts";
 import { inbound, initInbound, rejection, resumedDuring, type Rejection } from "./inbound.ts";
 import { attentionTools, controls, type Control } from "./controls.ts";
+import { manageInput, Publisher } from "./publisher.ts";
 import { message, ownerInput, prepareFiles, publishedFiles, type Message } from "./outgoing.ts";
 import { Artifacts, fileInfo, getFile, sendAlbum, sendFile, workspaceFile } from "./artifacts.ts";
 import { linkedRuns } from "./session-runs.ts";
@@ -476,8 +477,56 @@ export class Sessions {
       return { attentionOnly: true };
     }
     this.checkDelivery(id);
-    return { attentionOnly: false, owner: !!this.config.ownerNotifications && !row.grantId.startsWith("invite:"), html: htmlAvailable, files: !!opts.artifacts?.enabled, send: opts.notify };
+    const publish = !!this.config.publisher?.profiles.includes(row.profile) &&
+      !!opts.artifacts?.enabled && opts.notify && !row.grantId.startsWith("invite:");
+    return { attentionOnly: false, publish, owner: !!this.config.ownerNotifications && !row.grantId.startsWith("invite:"), html: htmlAvailable, files: !!opts.artifacts?.enabled, send: opts.notify };
   }
+  private publisher(thread:string,id:string,binding:unknown,owner:boolean) {
+    if (this.fromThread(thread,binding)!==id) throw new Problem(409,"binding_disconnected");
+    const cap=this.controlScope(id,binding);
+    const config=this.config.publisher;
+    if (!config || !cap.publish || (owner && !cap.owner)) throw new Problem(403,"publication_disabled");
+    const scope=hash(JSON.stringify([this.store.get(id).environmentId,thread,id,owner?"owner":"chat"]));
+    return new Publisher(config,scope,this.stop.signal);
+  }
+
+  private async withPublications(thread:string,id:string,binding:unknown,owner:boolean,
+    body:Message & {priority?:"normal"|"urgent"}) {
+    const publisher=this.publisher(thread,id,binding,owner);
+    if (!owner) this.checkNotification(this.get(id));
+    const root=this.store.get(id).root;
+    const { attachments, ...rest }=body;
+    const remaining:NonNullable<Message["attachments"]>=[];
+    const links:string[]=[];
+    const created:Awaited<ReturnType<Publisher["create"]>>[]=[];
+    try {
+      for (const item of attachments!) {
+        if (!("publish" in item)) { remaining.push(item); continue; }
+        const { publish, ...local }=item;
+        const result=await publisher.create(root,{path:item.path,...publish});
+        created.push(result);
+        if ("render" in local) remaining.push(local);
+        const label=("render" in local ? undefined : local.caption) ?? publish.title;
+        links.push((label ? label+"\n" : "")+result.url);
+      }
+      this.publisher(thread,id,binding,owner);
+      const delivered={ ...rest, text:[body.text,...links].filter(Boolean).join("\n\n"),
+        ...(remaining.length && {attachments:remaining}) };
+      const receipt=owner ? await this.notifyOwner(thread,id,binding,delivered)
+        : remaining.length ? await this.publish(thread,delivered,binding)
+        : this.change(id,s=>{
+          this.support.checkPublic(id,delivered);
+          this.notify(s,delivered);
+          return {seq:s.seq};
+        });
+      // A private link belongs only to the owner queue, never an MCP receipt.
+      return {...receipt,publications:created.map(({id,revision,expires})=>({id,revision,expires}))};
+    } catch (err) {
+      await Promise.allSettled(created.map(p=>publisher.revoke(p.id)));
+      throw err;
+    }
+  }
+
   private async notifyOwner(thread: string, id: string, binding: unknown, data: unknown) {
     const authorize = () => {
       if (this.fromThread(thread, binding) !== id || !this.controlScope(id, binding).owner)
@@ -657,14 +706,25 @@ export class Sessions {
       return { id: binding.id };
     }
     const id = this.fromThread(thread, bindingId);
+    if (action === "manage_artifact") {
+      const input=manageInput.safeParse(data);
+      if (!input.success) throw new Problem(422,"invalid_publication");
+      return this.publisher(thread,id,bindingId,input.data.audience==="owner")
+        .manage(this.store.get(id).root,input.data);
+    }
     if (action === "send_message") {
       const input = message.safeParse(data);
       if (!input.success) throw new Problem(422, "invalid_message");
+      if (input.data.attachments?.some(a=>"publish" in a))
+        return this.withPublications(thread,id,bindingId,false,input.data);
       if (input.data.attachments) return this.publish(thread, input.data, bindingId);
       action = "message";
       data = input.data;
     }
     if (action === "notify_owner") {
+      const input=ownerInput(htmlAvailable,true).safeParse(data);
+      if (input.success && input.data.attachments?.some(a=>"publish" in a))
+        return this.withPublications(thread,id,bindingId,true,input.data);
       return this.notifyOwner(thread,id,bindingId,data);
     }
     if (action === "control_tools") return this.controlScope(id, bindingId);

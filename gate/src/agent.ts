@@ -148,7 +148,7 @@ export async function agentRequest(
   if (Buffer.byteLength(encoded) > agentRequestLimit)
     throw Error("too_large: limit 262144 UTF-8 bytes including JSON fields. Split the reply or use attachments if enabled.");
   const action = "action" in payload ? String(payload.action) : "";
-  const timeout = ["send_message", "notify_owner"].includes(action) ? 300_000
+  const timeout = ["send_message", "notify_owner", "manage_artifact"].includes(action) ? 300_000
     : ["subscribe", "send_file", "send_html", "send_album", "get_file",
       "request_attention", "resolve_attention", "get_attention"].includes(action) ? 60_000 : 5000;
   const req = request({

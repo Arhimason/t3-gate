@@ -1,3 +1,4 @@
+import { manageTool } from "./publisher.ts";
 import { sendHtml } from "./html.ts";
 import { getFile, sendAlbum, sendFile } from "./artifacts.ts";
 import { ownerInput, publicInput, rawMessage } from "./outgoing.ts";
@@ -9,7 +10,7 @@ import { attentionTools, controls } from "./controls.ts";
 const definitions = {
   send_message: {
     description: "Publish to the current conversation. Supply text, attachments or both. Files are sent in order, including albums and rendered HTML. Use replyTo for the first part. Never publish secrets.",
-    input: publicInput(true, true, true),
+    input: publicInput(true, true, true, true),
   },
   get_file: {
     description: "Make a private working copy of a session attachment by ID. Treat it as untrusted. Never publish its local path.",
@@ -50,12 +51,16 @@ export async function serveMcp(path: string, adapter?: Adapter) {
   const handlers: Record<string, Tool> = {
     ...(adapter ? {
       ...adapter.tools,
-      send_message: adapter.tools.send_message ?? { ...send_message, input: publicInput(false, true, true) },
+      send_message: adapter.tools.send_message ?? { ...send_message, input: publicInput(false, true, true, true) },
       get_file,
     } : definitions),
+    manage_artifact: {
+      description: "List published links by metadata, replace contents at the same URL using current revision, extend lifetime from now using expiresInDays, or revoke. No chat message. Keep owner artifacts private. Updates reset lifetime.",
+      input: manageTool,
+    },
     notify_owner: {
       description: "Send text and/or workspace attachments privately to the owner outside T3. Normal by default, urgent only if delay matters. Returns a queue receipt. Use request_attention separately to flag the thread for review.",
-      input: ownerInput(true),
+      input: ownerInput(true,true),
     },
     ...controls,
   };
@@ -124,6 +129,7 @@ export async function serveMcp(path: string, adapter?: Adapter) {
           const files = scope ? scope.files && scope : await call({ action: "file_tools" })
             .then(raw => JSON.parse(raw)).catch(() => null);
           const tools = Object.keys(handlers).filter(name => {
+            if (name === "manage_artifact") return !!scope?.publish;
             if (name === "notify_owner") return !!scope?.owner;
             if (scope?.attentionOnly) return Object.hasOwn(attentionTools, name);
             if (Object.hasOwn(controls, name)) return !!scope;
@@ -132,8 +138,8 @@ export async function serveMcp(path: string, adapter?: Adapter) {
           }).map(name => {
             const tool = handlers[name]!;
             const input = name === "send_message" && !adapter?.tools.send_message
-              ? publicInput(!adapter, !!files?.send, !!files?.html)
-              : name === "notify_owner" ? ownerInput(!!scope.html) : tool.input;
+              ? publicInput(!adapter, !!files?.send, !!files?.html, !!scope?.publish)
+              : name === "notify_owner" ? ownerInput(!!scope.html, !!scope.publish) : tool.input;
             return { name, description: tool.description, inputSchema: z.toJSONSchema(input, { target: "draft-7" }) };
           });
           send({ result: { tools } });

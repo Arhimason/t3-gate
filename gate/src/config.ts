@@ -118,6 +118,10 @@ const grantSchema = z.strictObject({
 });
 const ownerRoute = z.strictObject({ grant: name, destination: name });
 const configSchema = z.strictObject({
+  publisher: z.strictObject({
+    origin: z.url(), keyFile: text, caFile: text.optional(),
+    profiles: z.array(name).min(1),
+  }).optional(),
   ownerNotifications: z.strictObject({
     normal: ownerRoute, urgent: ownerRoute,
     maxFileSizeMB: count.max(50).default(50),
@@ -217,6 +221,21 @@ export function loadConfig(file: string) {
       }
     }
   }
+  const publisher = data.publisher;
+  if (publisher) {
+    const url = new URL(publisher.origin);
+    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash ||
+        (url.protocol !== "https:" && !(url.protocol === "http:" && local.has(url.hostname))))
+      throw Error("publisher requires HTTPS or local HTTP");
+    publisher.origin = url.origin;
+    publisher.keyFile = path(publisher.keyFile);
+    if (publisher.caFile) publisher.caFile = path(publisher.caFile);
+    for (const name of publisher.profiles)
+      if (!profiles[name]?.session?.artifacts?.enabled) throw Error("Publisher requires session files");
+    if (!/^[!-~]{32,512}$/.test(readFileSync(publisher.keyFile,"utf8").trim()))
+      throw Error("Invalid publisher key");
+    if (publisher.caFile) readFileSync(publisher.caFile);
+  }
   const keys = new Map<Grant, Buffer>();
   for (const [id, g] of Object.entries(grants)) {
     for (const profile of g.profiles) {
@@ -272,6 +291,7 @@ export function loadConfig(file: string) {
   return {
     listen,
     t3,
+    publisher,
     ownerNotifications: data.ownerNotifications,
     adminSocket: data.adminSocket ? path(data.adminSocket) : undefined,
     database: path(data.database),
