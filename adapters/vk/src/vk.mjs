@@ -1,3 +1,4 @@
+import { miniApp } from "./mini-app.mjs";
 import { accountClient, ownerPeer } from "./account.mjs";
 import { accountKey } from "../../shared/links.mjs";
 import { readFileSync } from "node:fs";
@@ -51,6 +52,7 @@ export function client(file) {
   const token = readFileSync(config.botTokenFile, "utf8").trim();
   if (!isId(ownerId) || !isId(groupId) || !token || /\s/.test(token)) throw Error("Invalid VK config");
   const gate = gateClient(config.gate);
+  const keyboard = miniApp(config.miniApp);
   const recognize = transcriber(config.transcription);
   async function call(method, params = {}) {
     const r = await checked("https://api.vk.com/method/" + method, {
@@ -79,12 +81,22 @@ export function client(file) {
       url.search = new URLSearchParams({ act: "a_check", key: server.key, ts, wait: 5 });
       return (await checked(url, { signal: AbortSignal.timeout(15000) })).json();
     },
-    async send(peer, key, message, attachments = [], replyTo) {
+    async send(peer, key, message, attachments = [], replyTo, fullText) {
       const args = { peer_id: peer, random_id: randomId(key), message, disable_mentions: 1, dont_parse_links: 1 };
       if (attachments.length) args.attachment = attachments.join(",");
       if (replyTo) args.forward = JSON.stringify({
         peer_id: peer, conversation_message_ids: [replyTo], is_reply: true,
       });
+      const buttons = keyboard?.(fullText ?? message);
+      if (buttons) {
+        try {
+          return await call("messages.send", { ...args, keyboard: buttons });
+        } catch (error) {
+          // VK rejected the keyboard or app. Preserve the random_id, reply,
+          // attachments and original URL. Ambiguous errors go to normal retry.
+          if (!(error instanceof VkError) || ![2, 15, 38, 100, 911, 912].includes(error.code)) throw error;
+        }
+      }
       return call("messages.send", args);
     },
     async receive(s, key, item, remaining = 50_000_000) {

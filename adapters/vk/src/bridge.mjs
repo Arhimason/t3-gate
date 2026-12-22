@@ -226,7 +226,7 @@ export class Bridge {
       const key = s.id + ":" + seq + ":" + i;
       const send = (body, tokens) => {
         if (this.get(s.peer)?.id !== s.id) return;
-        return this.api.send(s.peer,key,body,tokens,i === 0 && reply ? replyTo : undefined);
+        return this.api.send(s.peer,key,body,tokens,i === 0 && reply ? replyTo : undefined, ...(content ? [content] : []));
       };
       if (file) {
         const token = await this.gate.download(s,file,async blob => {

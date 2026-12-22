@@ -157,6 +157,7 @@ test("overflow becomes a document and albums retain order",async t=>{
   await b.page(b.get(42));
   assert.deepEqual(uploads,[["reply.txt",7001],["a",4],["b",4]]);
   assert.equal(sent.length,3);
+  assert.equal(sent[0][5],"x".repeat(7001));
 });
 
 test("attachment and upload URLs stay on VK hosts, stable random_id",()=>{
